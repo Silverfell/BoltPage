@@ -1,5 +1,5 @@
 cask "boltpage" do
-  version "3.1.1"
+  version "3.2.0"
 
   name "BoltPage"
   desc "Fast, lightweight Markdown viewer and editor"
@@ -8,12 +8,12 @@ cask "boltpage" do
   # Update these URLs with your GitHub releases or hosting location
   on_arm do
     url "https://github.com/Silverfell/BoltPage/releases/download/v#{version}/BoltPage-#{version}-arm64.dmg"
-    sha256 "04e0f142c929ca5456e98ebbe727d7e7816be16b5b2ff1a21d1c753eb373bd61"
+    sha256 "0e9a36b9f67d8795915d4b3b04495b41be0b1a63f74548748836d05d54be9485"
   end
 
   on_intel do
     url "https://github.com/Silverfell/BoltPage/releases/download/v#{version}/BoltPage-#{version}-x64.dmg"
-    sha256 "369a1e8beb975dc07f28c29be489b7d849ac62c3327cc223a8d0b5ebd7636ea2"
+    sha256 "cbb38b67a699b8d76a260cc7f0399b7eb6fa2e277def462de863c56a99c6309e"
   end
 
   auto_updates false
