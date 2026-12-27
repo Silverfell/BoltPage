@@ -1,9 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
-use crate::constants::{WINDOW_PREFIX_EDITOR, WINDOW_PREFIX_FILE, WINDOW_PREFIX_MARKDOWN};
+use crate::constants::{
+    EVENT_MENU_PRINT, WINDOW_PREFIX_EDITOR, WINDOW_PREFIX_FILE, WINDOW_PREFIX_MARKDOWN,
+};
 use crate::io;
 use crate::launch_gate::ShowDecision;
 use crate::menu;
@@ -46,6 +48,14 @@ fn normalize_path(path: &str) -> String {
         .unwrap_or_else(|_| path.to_string())
 }
 
+/// Title of a viewer window showing `path`.
+fn viewer_title(path: &Path) -> String {
+    match path.file_name().and_then(|n| n.to_str()) {
+        Some(name) => format!("BoltPage - {name}"),
+        None => "BoltPage".to_string(),
+    }
+}
+
 /// Every change to which file a window shows goes through here: the registry
 /// records it, and the path grant, saved session, recents, file watcher and
 /// menu follow from what it reports.
@@ -76,7 +86,13 @@ pub(crate) async fn apply_transition(
                 if !known_recent {
                     return Err("Access denied: path not authorized".to_string());
                 }
-                state.grants.grant_path(path);
+            }
+            // On its own grant the file outlasts the workspace folder it may
+            // have been opened from.
+            state.grants.grant_path(path);
+            // Before the menu rebuild below, which lists window titles.
+            if let Some(window) = app.get_webview_window(label) {
+                let _ = window.set_title(&viewer_title(Path::new(path)));
             }
             (state.windows.switch_file(label, path), true, false)
         }
@@ -241,12 +257,7 @@ pub(crate) async fn create_window_with_file(
             " window.__INITIAL_FILE_PATH__ = {};",
             serde_json::to_string(&path_str).unwrap()
         ));
-        let title = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| format!("BoltPage - {n}"))
-            .unwrap_or_else(|| "BoltPage".to_string());
-        (label, title, change)
+        (label, viewer_title(path), change)
     } else {
         let label = registry::new_label(WINDOW_PREFIX_MARKDOWN);
         (label, "BoltPage".to_string(), Change::default())
@@ -283,9 +294,15 @@ pub(crate) async fn create_window_with_file(
 // --- Print ---
 
 pub(crate) fn print_focused_webview(app: &AppHandle) {
-    for (_, window) in app.webview_windows() {
+    for (label, window) in app.webview_windows() {
         if window.is_focused().unwrap_or(false) {
-            let _ = window.print();
+            if is_editor_window_label(&label) {
+                // An editor keeps only the visible lines in its page: it lays
+                // out the whole text first, then calls print_current_window.
+                let _ = app.emit(EVENT_MENU_PRINT, ());
+            } else {
+                let _ = window.print();
+            }
             return;
         }
     }
@@ -392,6 +409,8 @@ pub(crate) async fn open_editor_window(
         state.windows.close(&editor_label);
         return Err(format!("Failed to create editor window: {e}"));
     }
+    // The Window submenu lists the new editor.
+    let _ = menu::rebuild_app_menu(&app);
 
     Ok(())
 }

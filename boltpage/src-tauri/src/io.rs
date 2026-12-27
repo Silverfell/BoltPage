@@ -20,15 +20,17 @@ fn file_url_to_path(s: &str) -> Option<PathBuf> {
 }
 
 pub(crate) fn resolve_file_path(input: &str) -> Option<PathBuf> {
-    if let Some(path) = file_url_to_path(input) {
-        return Some(path);
+    match std::env::current_dir() {
+        Ok(cwd) => Some(resolve_file_path_in(input, &cwd)),
+        Err(_) => file_url_to_path(input)
+            .or_else(|| Some(PathBuf::from(input)).filter(|path| path.is_absolute())),
     }
-    let path = PathBuf::from(input);
-    if path.is_absolute() {
-        Some(path)
-    } else {
-        std::env::current_dir().ok().map(|cwd| cwd.join(path))
-    }
+}
+
+/// `input`, a path or file URL, made absolute against `cwd`.
+pub(crate) fn resolve_file_path_in(input: &str, cwd: &Path) -> PathBuf {
+    // Joining an absolute path replaces `cwd`.
+    file_url_to_path(input).unwrap_or_else(|| cwd.join(input))
 }
 
 pub(crate) fn pathbuf_to_string(path: &Path) -> String {
@@ -156,34 +158,41 @@ pub(crate) async fn load_doc_asset(
     .map_err(|e| format!("Join error: {e}"))?
 }
 
-/// Replace relative `<img src>` values with data: URIs produced by `resolve`
-/// (src → (mime, base64)); tags whose asset can't be resolved are left
-/// untouched. Split from the AppHandle so the string mechanics are testable.
+/// Replace relative `<img src>` and `<source srcset>` values with data: URIs
+/// produced by `resolve` (src → (mime, base64)); tags whose asset can't be
+/// resolved are left untouched. Split from the AppHandle so the string
+/// mechanics are testable.
 fn embed_images_with<F>(html: &str, resolve: F) -> String
 where
     F: Fn(&str) -> Option<(String, String)>,
 {
+    const TAGS: [(&str, &str); 2] = [("<img", "src=\""), ("<source", "srcset=\"")];
+
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
-    while let Some(i) = rest.find("<img") {
+    while let Some((i, attribute)) = TAGS
+        .iter()
+        .filter_map(|(tag, attribute)| rest.find(tag).map(|i| (i, *attribute)))
+        .min()
+    {
         out.push_str(&rest[..i]);
         let tag_rest = &rest[i..];
         let end = tag_rest.find('>').map(|e| e + 1).unwrap_or(tag_rest.len());
-        out.push_str(&rewrite_img_src_with(&tag_rest[..end], &resolve));
+        out.push_str(&embed_attribute_with(&tag_rest[..end], attribute, &resolve));
         rest = &tag_rest[end..];
     }
     out.push_str(rest);
     out
 }
 
-fn rewrite_img_src_with<F>(tag: &str, resolve: &F) -> String
+fn embed_attribute_with<F>(tag: &str, attribute: &str, resolve: &F) -> String
 where
     F: Fn(&str) -> Option<(String, String)>,
 {
-    let Some(s) = tag.find("src=\"") else {
+    let Some(s) = tag.find(attribute) else {
         return tag.to_string();
     };
-    let val_start = s + 5;
+    let val_start = s + attribute.len();
     let Some(rel_end) = tag[val_start..].find('"') else {
         return tag.to_string();
     };
@@ -302,6 +311,41 @@ fn replace_file_atomically(temp_path: &Path, target_path: &Path) -> Result<(), S
     }
 }
 
+/// Give the replacement file what a fresh file lacks: the extended attributes
+/// (Finder tags and comments), the access list and the creation date.
+#[cfg(target_os = "macos")]
+fn copy_file_identity(from: &Path, to: &Path, to_file: &fs::File, metadata: &fs::Metadata) {
+    use std::ffi::CString;
+    use std::os::macos::fs::FileTimesExt;
+    use std::os::unix::ffi::OsStrExt;
+
+    if let (Ok(from), Ok(to)) = (
+        CString::new(from.as_os_str().as_bytes()),
+        CString::new(to.as_os_str().as_bytes()),
+    ) {
+        // SAFETY: both paths are NUL-terminated and outlive the call; a null
+        // state is what copyfile(3) takes for a one-off copy.
+        let status = unsafe {
+            libc::copyfile(
+                from.as_ptr(),
+                to.as_ptr(),
+                std::ptr::null_mut(),
+                libc::COPYFILE_XATTR | libc::COPYFILE_ACL,
+            )
+        };
+        // Not every volume stores these; the text still has to be saved.
+        if status != 0 {
+            eprintln!(
+                "Failed to copy file attributes: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+    if let Ok(created) = metadata.created() {
+        let _ = to_file.set_times(fs::FileTimes::new().set_created(created));
+    }
+}
+
 fn atomic_write_file(path: &Path, content: &str) -> Result<(), String> {
     let parent = path
         .parent()
@@ -311,6 +355,14 @@ fn atomic_write_file(path: &Path, content: &str) -> Result<(), String> {
         .and_then(|value| value.to_str())
         .ok_or_else(|| "Cannot write file with a non-UTF-8 name".to_string())?;
     let metadata = fs::metadata(path).map_err(|e| format!("Failed to stat file: {e}"))?;
+
+    // Replacing a hard-linked file would split it from its other names, so it
+    // is written in place, giving up the all-or-nothing replace.
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&metadata) > 1 {
+        return fs::write(path, content).map_err(|e| format!("Failed to write file: {e}"));
+    }
+
     let temp_path = parent.join(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
 
     let result = (|| -> Result<(), String> {
@@ -322,6 +374,8 @@ fn atomic_write_file(path: &Path, content: &str) -> Result<(), String> {
         temp_file
             .write_all(content.as_bytes())
             .map_err(|e| format!("Failed to write temp file: {e}"))?;
+        #[cfg(target_os = "macos")]
+        copy_file_identity(path, &temp_path, &temp_file, &metadata);
         temp_file
             .sync_all()
             .map_err(|e| format!("Failed to flush temp file: {e}"))?;
@@ -347,28 +401,59 @@ fn atomic_write_file(path: &Path, content: &str) -> Result<(), String> {
 
 // --- Tauri commands: file I/O ---
 
-#[tauri::command]
-pub(crate) fn read_file(app: AppHandle, path: String) -> Result<String, String> {
-    let canonical = app.state::<AppState>().grants.authorize(&path)?;
-    fs::read_to_string(&canonical).map_err(|e| format!("Failed to read file: {e}"))
+// Commands that touch whole files or documents work on a blocking thread, so a
+// large file or a slow disk does not freeze every window.
+
+/// Held while a save writes. A file with several hard links is written in
+/// place, and a read halfway through would return part of the text.
+static SAVING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+fn read_text(path: &Path) -> Result<String, String> {
+    let _no_save = SAVING.read().expect("save lock poisoned");
+    fs::read_to_string(path).map_err(|e| format!("Failed to read file: {e}"))
+}
+
+async fn off_main_thread<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|e| format!("Join error: {e}"))?
 }
 
 #[tauri::command]
-pub(crate) fn read_file_bytes_b64(app: AppHandle, path: String) -> Result<String, String> {
+pub(crate) async fn read_file(app: AppHandle, path: String) -> Result<String, String> {
     let canonical = app.state::<AppState>().grants.authorize(&path)?;
-    fs::read(&canonical)
-        .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
-        .map_err(|e| format!("Failed to read file bytes: {e}"))
+    off_main_thread(move || read_text(&canonical)).await
 }
 
 #[tauri::command]
-pub(crate) fn write_file(app: AppHandle, path: String, content: String) -> Result<(), String> {
+pub(crate) async fn read_file_bytes_b64(app: AppHandle, path: String) -> Result<String, String> {
     let canonical = app.state::<AppState>().grants.authorize(&path)?;
-    if !canonical.exists() {
-        return Err("File does not exist. Use create to make new files.".to_string());
-    }
-    atomic_write_file(&canonical, &content)?;
-    invalidate_cache_for_path_sync(&app, &path);
+    off_main_thread(move || {
+        fs::read(&canonical)
+            .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
+            .map_err(|e| format!("Failed to read file bytes: {e}"))
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn write_file(
+    app: AppHandle,
+    path: String,
+    content: String,
+) -> Result<(), String> {
+    let canonical = app.state::<AppState>().grants.authorize(&path)?;
+    off_main_thread(move || {
+        if !canonical.exists() {
+            return Err("File does not exist. Use create to make new files.".to_string());
+        }
+        let _saving = SAVING.write().expect("save lock poisoned");
+        atomic_write_file(&canonical, &content)
+    })
+    .await?;
+    invalidate_cache_for_path(&app, &path).await;
     Ok(())
 }
 
@@ -383,10 +468,8 @@ pub(crate) fn is_writable(app: AppHandle, path: String) -> Result<bool, String> 
 }
 
 #[tauri::command]
-pub(crate) fn format_json_pretty(content: String) -> Result<String, String> {
-    let value: serde_json::Value =
-        serde_json::from_str(&content).map_err(|e| format!("Invalid JSON: {e}"))?;
-    serde_json::to_string_pretty(&value).map_err(|e| format!("Failed to pretty-print JSON: {e}"))
+pub(crate) async fn format_json_pretty(content: String) -> Result<String, String> {
+    off_main_thread(move || markrust_core::format_json(&content)).await
 }
 
 // --- Tauri commands: rendering ---
@@ -394,10 +477,10 @@ pub(crate) fn format_json_pretty(content: String) -> Result<String, String> {
 /// Render an unsaved editor buffer. `kind` is one of the frontend's KIND_*
 /// names, each of which is also a file extension of that kind.
 #[tauri::command]
-pub(crate) fn render_buffer_to_html(kind: String, content: String) -> Result<String, String> {
+pub(crate) async fn render_buffer_to_html(kind: String, content: String) -> Result<String, String> {
     let kind = markrust_core::Kind::from_extension(&kind)
         .ok_or_else(|| format!("Unsupported document kind: {kind}"))?;
-    markrust_core::render(kind, &content)
+    off_main_thread(move || markrust_core::render(kind, &content)).await
 }
 
 #[tauri::command]
@@ -423,8 +506,7 @@ pub(crate) async fn render_file_to_html(app: AppHandle, path: String) -> Result<
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let content =
-                fs::read_to_string(&read_path).map_err(|e| format!("Failed to read file: {e}"))?;
+            let content = read_text(&read_path)?;
             Ok((size, mtime_secs, content))
         })
         .await
@@ -491,11 +573,8 @@ pub(crate) async fn save_clipboard_image(
     let ext_ok = doc
         .extension()
         .and_then(|e| e.to_str())
-        .map(|e| {
-            let l = e.to_lowercase();
-            l == "md" || l == "markdown"
-        })
-        .unwrap_or(false);
+        .and_then(markrust_core::Kind::from_extension)
+        == Some(markrust_core::Kind::Markdown);
     if !ext_ok {
         return Err("Images can only be pasted into Markdown files".to_string());
     }
@@ -593,13 +672,81 @@ pub(crate) fn open_custom_css(app: AppHandle) -> Result<(), String> {
 
 // --- Tauri commands: export ---
 
+/// Math or a diagram the preview has rendered: which of the two (the last
+/// class of its element), the source as written in the document, and the
+/// markup to show in its place.
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct RenderedBlock {
+    pub kind: String,
+    pub source: String,
+    pub html: String,
+}
+
+/// Replace the math and Mermaid sources in a rendered fragment with their
+/// rendered form. Those renderers are JavaScript, so the preview supplies the
+/// results; a block it has not rendered keeps its source.
+fn insert_rendered_blocks(fragment: &str, rendered: &[RenderedBlock]) -> String {
+    use std::collections::HashMap;
+
+    // The HTML parser may drop or rewrite newlines on the way through the
+    // preview, so sources are compared without regard to blank runs.
+    fn key(source: &str) -> String {
+        source.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+    let by_source: HashMap<(&str, String), &str> = rendered
+        .iter()
+        .map(|block| {
+            (
+                (block.kind.as_str(), key(&block.source)),
+                block.html.as_str(),
+            )
+        })
+        .collect();
+
+    let mut out = String::with_capacity(fragment.len());
+    let mut rest = fragment;
+    while let Some((i, kind, open, close)) = [
+        (
+            "math-inline",
+            r#"<span class="math math-inline">"#,
+            "</span>",
+        ),
+        (
+            "math-display",
+            r#"<div class="math math-display">"#,
+            "</div>",
+        ),
+        ("mermaid", r#"<pre class="mermaid">"#, "</pre>"),
+    ]
+    .into_iter()
+    .filter_map(|(kind, open, close)| rest.find(open).map(|i| (i, kind, open, close)))
+    .min()
+    {
+        let start = i + open.len();
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let end = rest.find(close).unwrap_or(rest.len());
+        let source = markrust_core::unescape_html(&rest[..end]);
+        out.push_str(
+            by_source
+                .get(&(kind, key(&source)))
+                .unwrap_or(&&rest[..end]),
+        );
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 async fn export_html_inner(
     app: &AppHandle,
     path: &str,
     theme: &str,
     document_font_stack: Option<&str>,
+    rendered: Vec<RenderedBlock>,
 ) -> Result<String, String> {
     let fragment = render_file_to_html(app.clone(), path.to_string()).await?;
+    let fragment = insert_rendered_blocks(&fragment, &rendered);
     // Inline relative images so the exported file stands alone.
     let fragment = {
         let app = app.clone();
@@ -617,10 +764,14 @@ async fn export_html_inner(
         _ => "",
     };
 
-    let title = Path::new(path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("Exported Document");
+    let title = markrust_core::escape_html(
+        Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Exported Document"),
+    );
+    // Syntax colours follow the theme on screen and are dark-on-white on paper.
+    let print_syntax_css = markrust_core::get_syntax_theme_css("light").unwrap_or_default();
 
     let font_override = document_font_stack
         .map(|stack| format!("<style>:root{{--document-font-family:{stack};}}</style>"))
@@ -645,7 +796,15 @@ async fn export_html_inner(
 {base_css}
 </style>
 <style>
+@media screen {{
 {syntax_css}
+}}
+@media print {{
+{print_syntax_css}
+}}
+/* The app scrolls a pane inside a fixed window; a page scrolls itself. */
+html, body {{ height: auto; overflow: visible; background: var(--content-bg); }}
+.content-wrapper {{ overflow: visible; }}
 </style>
 {font_override}
 {custom_block}
@@ -667,12 +826,20 @@ pub(crate) async fn save_html_export(
     path: String,
     theme: String,
     document_font_stack: Option<String>,
+    rendered: Vec<RenderedBlock>,
 ) -> Result<Option<String>, String> {
     use tauri_plugin_dialog::DialogExt;
 
     app.state::<AppState>().grants.authorize(&path)?;
 
-    let html = export_html_inner(&app, &path, &theme, document_font_stack.as_deref()).await?;
+    let html = export_html_inner(
+        &app,
+        &path,
+        &theme,
+        document_font_stack.as_deref(),
+        rendered,
+    )
+    .await?;
 
     let app_clone = app.clone();
     let selection = tauri::async_runtime::spawn_blocking(move || {
@@ -717,11 +884,8 @@ pub(crate) async fn open_file_dialog(app: AppHandle) -> Result<Option<String>, S
         app_clone
             .dialog()
             .file()
-            .add_filter(
-                "Supported",
-                &["md", "markdown", "json", "yaml", "yml", "txt", "pdf"],
-            )
-            .add_filter("Markdown", &["md", "markdown"])
+            .add_filter("Supported", crate::workspace::WORKSPACE_EXTENSIONS)
+            .add_filter("Markdown", &["md", "markdown", "mdown", "mkd", "mkdn"])
             .add_filter("JSON", &["json"])
             .add_filter("YAML", &["yaml", "yml"])
             .add_filter("Text", &["txt"])
@@ -740,6 +904,20 @@ pub(crate) async fn open_file_dialog(app: AppHandle) -> Result<Option<String>, S
     }
 
     Ok(file_path.map(|p| p.to_string()))
+}
+
+/// Pick a file and open it in a viewer window of its own (Open from an editor
+/// window, which has no preview to show it in). The path comes from the
+/// dialog, not from the webview, so opening it grants it.
+#[tauri::command]
+pub(crate) async fn open_file_in_new_window(app: AppHandle) -> Result<(), String> {
+    let Some(path) = open_file_dialog(app.clone()).await? else {
+        return Ok(());
+    };
+    crate::window::create_window_with_file(&app, Some(PathBuf::from(path)), false)
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("Failed to open window: {e}"))
 }
 
 #[tauri::command]
@@ -881,6 +1059,60 @@ mod tests {
     }
 
     #[test]
+    fn embed_images_with_handles_picture_sources() {
+        let resolve =
+            |src: &str| (src == "dark.png").then(|| ("image/png".to_string(), "QUJD".to_string()));
+        assert_eq!(
+            embed_images_with(
+                r#"<source media="x" srcset="dark.png"><source srcset="a.png 1x, b.png 2x"><img src="l.png">"#,
+                resolve
+            ),
+            r#"<source media="x" srcset="data:image/png;base64,QUJD"><source srcset="a.png 1x, b.png 2x"><img src="l.png">"#
+        );
+    }
+
+    #[test]
+    fn rendered_blocks_replace_their_source() {
+        let block = |kind: &str, source: &str, html: &str| RenderedBlock {
+            kind: kind.to_string(),
+            source: source.to_string(),
+            html: html.to_string(),
+        };
+        let fragment = "<p><span class=\"math math-inline\">a &lt; b</span> x \
+             <span class=\"math math-inline\">unseen</span></p>\
+             <pre class=\"mermaid\">\ngraph TD;\nA--&gt;B\n</pre>";
+        assert_eq!(
+            insert_rendered_blocks(
+                fragment,
+                &[
+                    block("math-inline", "a < b", "<math>1</math>"),
+                    block("math-display", "a < b", "<math>2</math>"),
+                    block("mermaid", "graph TD;\nA-->B\n", "<svg></svg>"),
+                ]
+            ),
+            "<p><span class=\"math math-inline\"><math>1</math></span> x \
+             <span class=\"math math-inline\">unseen</span></p>\
+             <pre class=\"mermaid\"><svg></svg></pre>"
+        );
+        assert_eq!(insert_rendered_blocks(fragment, &[]), fragment);
+    }
+
+    #[test]
+    fn relative_arguments_resolve_against_the_callers_folder() {
+        let cwd = env::temp_dir();
+        let absolute = cwd.join("b.md");
+        assert_eq!(resolve_file_path_in("a.md", &cwd), cwd.join("a.md"));
+        assert_eq!(
+            resolve_file_path_in(absolute.to_str().unwrap(), Path::new("elsewhere")),
+            absolute
+        );
+        assert_eq!(
+            resolve_file_path_in(Url::from_file_path(&absolute).unwrap().as_str(), &cwd),
+            absolute
+        );
+    }
+
+    #[test]
     fn sniff_image_ext_recognizes_formats() {
         assert_eq!(
             sniff_image_ext(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00]),
@@ -921,6 +1153,52 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty());
 
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_keeps_hard_links_together() {
+        let dir = unique_temp_dir();
+        let (path, other) = (dir.join("a.md"), dir.join("b.md"));
+        fs::write(&path, "before").unwrap();
+        fs::hard_link(&path, &other).unwrap();
+
+        atomic_write_file(&path, "after").unwrap();
+
+        assert_eq!(fs::read_to_string(&other).unwrap(), "after");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn saving_keeps_finder_tags_and_creation_date() {
+        use std::os::macos::fs::FileTimesExt;
+        use std::process::Command;
+        use std::time::{Duration, SystemTime};
+
+        const TAGS: &str = "com.apple.metadata:_kMDItemUserTags";
+        let dir = unique_temp_dir();
+        let path = dir.join("tagged.md");
+        fs::write(&path, "before").unwrap();
+        let created = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_times(fs::FileTimes::new().set_created(created))
+            .unwrap();
+        let xattr = |args: &[&str]| {
+            let out = Command::new("xattr").args(args).arg(&path).output();
+            String::from_utf8(out.unwrap().stdout).unwrap()
+        };
+        xattr(&["-w", TAGS, "red"]);
+
+        atomic_write_file(&path, "after").unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "after");
+        assert_eq!(xattr(&["-p", TAGS]).trim(), "red");
+        let metadata = fs::metadata(&path).unwrap();
+        assert_eq!(metadata.created().unwrap(), created);
+        // A save is still a modification.
+        assert!(metadata.modified().unwrap().elapsed().unwrap() < Duration::from_secs(60));
         fs::remove_dir_all(dir).unwrap();
     }
 }

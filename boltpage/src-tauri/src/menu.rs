@@ -143,9 +143,26 @@ pub(crate) fn rebuild_app_menu(app: &AppHandle) -> tauri::Result<()> {
 
     // Edit menu: predefined items route through the OS responder chain,
     // giving native Undo/Cut/Copy/Paste/Select All with automatic enable/disable.
+    // Undo and Redo have no predefined item on Windows. There they are plain
+    // items without an accelerator, which would take Ctrl+Z from text fields.
+    #[cfg(target_os = "macos")]
+    let (undo, redo) = (
+        PredefinedMenuItem::undo(app, None)?,
+        PredefinedMenuItem::redo(app, None)?,
+    );
+    #[cfg(not(target_os = "macos"))]
+    let (undo, redo) = (
+        MenuItemBuilder::with_id(MENU_UNDO, "Undo").build(app)?,
+        MenuItemBuilder::with_id(MENU_REDO, "Redo").build(app)?,
+    );
+    let palette_label = if cfg!(target_os = "macos") {
+        "Command Palette…  ⌘K ⌘P"
+    } else {
+        "Command Palette…  Ctrl+K Ctrl+P"
+    };
     let edit_menu = SubmenuBuilder::new(app, "Edit")
-        .item(&PredefinedMenuItem::undo(app, None)?)
-        .item(&PredefinedMenuItem::redo(app, None)?)
+        .item(&undo)
+        .item(&redo)
         .separator()
         .item(&PredefinedMenuItem::cut(app, None)?)
         .item(&PredefinedMenuItem::copy(app, None)?)
@@ -178,10 +195,7 @@ pub(crate) fn rebuild_app_menu(app: &AppHandle) -> tauri::Result<()> {
                 .build(app)?,
         )
         .separator()
-        .item(
-            &MenuItemBuilder::with_id(MENU_COMMAND_PALETTE, "Command Palette…  ⌘K ⌘P")
-                .build(app)?,
-        )
+        .item(&MenuItemBuilder::with_id(MENU_COMMAND_PALETTE, palette_label).build(app)?)
         .build()?;
 
     // Format menu: text-editing shortcuts routed through the focused editor

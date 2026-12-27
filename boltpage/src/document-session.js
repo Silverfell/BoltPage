@@ -19,6 +19,13 @@ import { KIND_JSON } from './constants.js';
 
 const AUTOSAVE_DELAY_MS = 700; // Slightly longer debounce for smoother typing
 
+const BYTE_ORDER_MARK = '\uFEFF';
+
+/** File content as the buffer holds it: no byte order mark, LF line ends. */
+function bufferText(raw) {
+    return (raw.startsWith(BYTE_ORDER_MARK) ? raw.slice(1) : raw).replace(/\r\n/g, '\n');
+}
+
 /**
  * @param {object} deps
  * @param {string} deps.kind - document kind (KIND_* from constants.js)
@@ -35,7 +42,11 @@ export function createDocumentSession({ kind, read, write, formatJson, buffer, c
     const { setTimeout: startTimer, clearTimeout: stopTimer } = clock;
 
     let dirty = false;
+    // How the file differs from diskText: its line ends ('LF', 'CRLF', or
+    // 'Mixed' with the ending of each line in lineEnds) and byte order mark.
     let eol = 'LF';
+    let lineEnds = [];
+    let hasMark = false;
     // Last known on-disk content, LF-normalized. Used to tell our own save echo
     // (and no-op rewrites) apart from genuine external modifications.
     let diskText = '';
@@ -49,6 +60,10 @@ export function createDocumentSession({ kind, read, write, formatJson, buffer, c
     // A save() caller is waiting on the flush in flight.
     let awaited = false;
     let autosaveDue = false;
+    // Saves that reached the disk, and change events seen so far: reads and
+    // saves run side by side, so a read can come back out of date.
+    let writes = 0;
+    let changeEvents = 0;
 
     function replaceBuffer(text, why) {
         replacing = true;
@@ -68,14 +83,52 @@ export function createDocumentSession({ kind, read, write, formatJson, buffer, c
         }, AUTOSAVE_DELAY_MS);
     }
 
+    /** Take note of what is on disk now. Returns it as the buffer holds it. */
+    function remember(raw) {
+        hasMark = raw.startsWith(BYTE_ORDER_MARK);
+        const ends = raw.match(/\r?\n/g) || [];
+        const crlf = ends.filter((end) => end === '\r\n').length;
+        eol = crlf === 0 ? 'LF' : crlf === ends.length ? 'CRLF' : 'Mixed';
+        lineEnds = eol === 'Mixed' ? ends : [];
+        diskText = bufferText(raw);
+        return diskText;
+    }
+
+    /**
+     * `text` with the file's line ends and byte order mark put back. In a file
+     * that mixes line ends, lines before and after the edited part keep their
+     * own; the edited part gets the more common one.
+     */
+    function encode(text) {
+        const mark = hasMark ? BYTE_ORDER_MARK : '';
+        if (eol === 'LF') return mark + text;
+        if (eol === 'CRLF') return mark + text.replace(/\n/g, '\r\n');
+
+        const lines = text.split('\n');
+        const old = diskText.split('\n');
+        const shorter = Math.min(lines.length, old.length);
+        let head = 0;
+        while (head < shorter && lines[head] === old[head]) head++;
+        let tail = 0;
+        while (tail < shorter - head && lines.at(-1 - tail) === old.at(-1 - tail)) tail++;
+        const crlf = lineEnds.filter((end) => end === '\r\n').length;
+        const common = crlf * 2 > lineEnds.length ? '\r\n' : '\n';
+        const shift = old.length - lines.length;
+        const last = lines.length - 1;
+        return mark + lines.map((line, i) => {
+            if (i === last) return line;
+            if (i < head) return line + (lineEnds[i] ?? common);
+            if (i > last - tail) return line + (lineEnds[i + shift] ?? common);
+            return line + common;
+        }).join('');
+    }
+
     /**
      * Normalize raw file content for the buffer. The buffer is kept
-     * LF-normalized; the on-disk EOL mode is remembered and re-applied on save.
+     * LF-normalized; the line ends on disk are re-applied on save.
      */
     async function ingest(raw) {
-        eol = raw.includes('\r\n') ? 'CRLF' : 'LF';
-        const normalized = raw.replace(/\r\n/g, '\n');
-        diskText = normalized;
+        const normalized = remember(raw);
         if (kind !== KIND_JSON) return normalized;
         try {
             return await formatJson(normalized);
@@ -104,7 +157,8 @@ export function createDocumentSession({ kind, read, write, formatJson, buffer, c
     async function writeOnce() {
         let content = buffer.getText();
 
-        // For JSON files, normalize to the same pretty-sorted format as preview
+        // JSON files are laid out the way the preview shows them; only the
+        // whitespace between tokens changes.
         if (kind === KIND_JSON) {
             try {
                 const formatted = await formatJson(content);
@@ -121,15 +175,16 @@ export function createDocumentSession({ kind, read, write, formatJson, buffer, c
         }
 
         try {
-            // Buffer text is LF-normalized; re-apply the file's on-disk EOL mode.
-            await write(eol === 'CRLF' ? content.replace(/\n/g, '\r\n') : content);
+            const encoded = encode(content);
+            await write(encoded);
+            writes++;
+            remember(encoded);
         } catch (err) {
             // REASON: any write failure means the same thing here - not on disk.
             console.error('Failed to save file:', err);
             onStatus('Error saving');
             return false;
         }
-        diskText = content;
         // Only clear the dirty flag when the buffer still matches what we
         // wrote; edits that landed during the write keep it set so the next
         // save persists them instead of seeing a falsely-clean buffer.
@@ -186,22 +241,35 @@ export function createDocumentSession({ kind, read, write, formatJson, buffer, c
      *   visible instead of a silent clobber).
      */
     async function externalChange() {
+        const event = ++changeEvents;
         let raw;
-        try {
-            raw = await read();
-        } catch (err) {
-            // REASON: a file that cannot be re-read leaves the buffer as it is.
-            console.error('Failed to re-read externally changed file:', err);
-            return;
+        for (;;) {
+            if (flushing) await flushing;
+            const writesBefore = writes;
+            try {
+                raw = await read();
+            } catch (err) {
+                // REASON: a file that cannot be re-read leaves the buffer as it is.
+                console.error('Failed to re-read externally changed file:', err);
+                return;
+            }
+            if (event !== changeEvents) return; // a later event reads it again
+            // A save during the read: what came back may be the text before it.
+            if (!flushing && writes === writesBefore) break;
         }
-        const normalized = raw.replace(/\r\n/g, '\n');
-        if (normalized === diskText) return;
+        if (bufferText(raw) === diskText) return;
         if (dirty) {
-            diskText = normalized;
+            remember(raw);
             onStatus('File changed on disk');
             return;
         }
-        replaceBuffer(await ingest(raw), 'reload');
+        const text = await ingest(raw);
+        if (diskText !== bufferText(raw)) return; // changed again meanwhile
+        if (dirty) {
+            onStatus('File changed on disk');
+            return;
+        }
+        replaceBuffer(text, 'reload');
         onStatus('Reloaded');
     }
 

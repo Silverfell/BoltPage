@@ -17,11 +17,17 @@ import {
     setupChordShortcuts,
     createCommandPalette,
     setBadgeState,
+    matchForSearchHit,
+    IS_MAC,
+    platformShortcuts,
+    localizeShortcutLabels,
 } from './shared.js';
 import {
     EVENT_FILE_CHANGED,
     EVENT_EDITOR_WINDOW_CLOSED,
     EVENT_EDITOR_BUFFER_CHANGED,
+    EVENT_EXPORT_REQUESTED,
+    EVENT_WORKSPACE_CHANGED,
     EVENT_MENU_OPEN,
     EVENT_MENU_OPEN_FOLDER,
     EVENT_MENU_CLOSE,
@@ -172,7 +178,7 @@ function updateExportButtonState() {
             : 'Open a file to export HTML';
     } else {
         exportBtn.removeAttribute('disabled');
-        exportBtn.title = 'Export HTML (Ctrl+Shift+E)';
+        exportBtn.title = platformShortcuts('Export HTML (Ctrl+Shift+E)');
     }
 }
 
@@ -190,12 +196,16 @@ function updateFindButtonState() {
         return;
     }
     findBtn.removeAttribute('disabled');
-    findBtn.title = 'Find (Ctrl+F)';
+    findBtn.title = platformShortcuts('Find (Ctrl+F)');
 }
 
 async function ensureSyntaxCss(theme) {
     try {
-        const css = await invoke('get_syntax_css', { theme });
+        // Paper is white, so printing takes the light colours.
+        const [css, printCss] = await Promise.all([
+            invoke('get_syntax_css', { theme }),
+            invoke('get_syntax_css', { theme: 'light' }),
+        ]);
         let styleEl = document.getElementById('syntax-css');
         if (!styleEl) {
             styleEl = document.createElement('style');
@@ -206,7 +216,7 @@ async function ensureSyntaxCss(theme) {
             const userCss = document.getElementById('user-css');
             if (userCss) document.head.appendChild(userCss);
         }
-        styleEl.textContent = css;
+        styleEl.textContent = `@media screen {\n${css}\n}\n@media print {\n${printCss}\n}`;
     } catch (err) {
         console.error('Failed to load syntax CSS:', err);
     }
@@ -256,6 +266,7 @@ async function renderMath(scope) {
     for (const el of nodes) {
         const display = el.classList.contains('math-display');
         const src = el.textContent || '';
+        el.dataset.bpSrc = src;
         try {
             katex.render(src, el, { displayMode: display, throwOnError: false });
         } catch (err) {
@@ -274,7 +285,7 @@ const previewPatcher = createPreviewPatcher({
         range.selectNodeContents(previewContainer);
         return Array.from(range.createContextualFragment(html).childNodes);
     },
-    enhancers: [renderMath, renderMermaid, hydrateLocalImages],
+    enhancers: [renderMath, renderMermaid, loadLocalImages],
     find: { beforePatch: clearFindHighlights, afterPatch: () => findBar.contentChanged() },
     onOutlineChanged: buildTOC,
     onMetricsInvalidated: () => { cachedPreMetrics = null; },
@@ -309,7 +320,16 @@ function ensureMermaid() {
     return mermaidReady;
 }
 
-async function renderMermaid(scope) {
+// Settles when every diagram asked for so far has been drawn, or has failed.
+let mermaidIdle = Promise.resolve();
+
+function renderMermaid(scope) {
+    const drawing = drawMermaid(scope);
+    mermaidIdle = Promise.all([mermaidIdle, drawing]);
+    return drawing;
+}
+
+async function drawMermaid(scope) {
     const nodes = collectRenderTargets(scope, 'pre.mermaid');
     if (!nodes.length) return;
     let mermaid;
@@ -353,19 +373,54 @@ async function reRenderMermaidForTheme() {
     await renderMermaid(container);
 }
 
+/** Math and diagrams as this preview renders them, for the exported file.
+ *  Math becomes MathML, which needs neither KaTeX's stylesheet nor its fonts. */
+async function renderedBlocks() {
+    const blocks = [];
+    const math = previewContainer.querySelectorAll('.math');
+    if (math.length) {
+        const katex = await ensureKatex();
+        for (const el of math) {
+            const display = el.classList.contains('math-display');
+            const source = el.dataset.bpSrc ?? el.textContent;
+            blocks.push({
+                kind: display ? 'math-display' : 'math-inline',
+                source,
+                html: katex.renderToString(source, { displayMode: display, throwOnError: false, output: 'mathml' }),
+            });
+        }
+    }
+    await mermaidIdle;
+    for (const el of previewContainer.querySelectorAll('pre.mermaid')) {
+        const svg = el.querySelector('svg');
+        if (svg) blocks.push({ kind: 'mermaid', source: el.dataset.bpSrc, html: svg.outerHTML });
+    }
+    return blocks;
+}
+
+/** Show a short message in the header's status pill. */
+function flashStatus(text, tone, ms = 2500) {
+    const pill = document.getElementById('update-status');
+    if (!pill) return;
+    setBadgeState(pill, text, tone, false);
+    clearTimeout(updateStatusTimeout);
+    updateStatusTimeout = setTimeout(() => setBadgeState(pill, '', null, true), ms);
+}
+
 async function exportHtml() {
     if (!currentFilePath) return;
     if (currentKind === KIND_PDF) return;
     try {
-        const documentFontStack = resolveFontStack('document', appearance.get('documentFont'));
-        const result = await invoke('save_html_export', {
+        const saved = await invoke('save_html_export', {
             path: currentFilePath,
             theme: appearance.get('theme'),
-            documentFontStack,
+            documentFontStack: resolveFontStack('document', appearance.get('documentFont')),
+            rendered: await renderedBlocks(),
         });
-        void result;
+        if (saved) flashStatus('Exported', 'success');
     } catch (err) {
         console.error('HTML export failed:', err);
+        flashStatus(`Export failed: ${err?.message || err}`, 'warning', 8000);
     }
 }
 
@@ -442,11 +497,17 @@ function setSidebarTab(tab) {
     }
 }
 
+// Refreshes can overlap (window focus, a new folder): the newest one counts.
+let treeRefresh = 0;
+
 async function refreshFileTree() {
+    const refresh = ++treeRefresh;
     const tree = document.getElementById('file-tree');
     if (!tree || !workspaceFolder) return;
-    tree.innerHTML = '';
-    await renderDirInto(tree, workspaceFolder, 0);
+    const fresh = document.createElement('div');
+    await renderDirInto(fresh, workspaceFolder, 0);
+    if (refresh !== treeRefresh) return;
+    tree.replaceChildren(...fresh.childNodes);
     updateTreeActiveFile();
 }
 
@@ -503,17 +564,36 @@ function updateTreeActiveFile() {
     });
 }
 
+/** Show `folder` in the sidebar, or none when null. All windows share the
+ *  folder, so this also runs when another window picked or closed it. */
+async function showWorkspaceFolder(folder) {
+    if (folder !== workspaceFolder) {
+        workspaceFolder = folder;
+        expandedDirs.clear();
+        workspaceFileIndex = [];
+        if (!folder) workspaceTabActive = 'outline';
+        else if (!currentFilePath) workspaceTabActive = 'files';
+        const tree = document.getElementById('file-tree');
+        if (tree) tree.innerHTML = '';
+        const searchResults = document.getElementById('search-results');
+        if (searchResults) searchResults.innerHTML = '';
+        const searchInput = document.getElementById('search-input');
+        if (searchInput) searchInput.value = '';
+        const searchStatus = document.getElementById('search-status');
+        if (searchStatus) searchStatus.hidden = true;
+    }
+    buildTOC();
+    updateSidebarTabs();
+    await refreshFileTree();
+}
+
 async function openFolder() {
     try {
         const folder = await invoke('open_folder_dialog');
         if (!folder) return;
-        workspaceFolder = folder;
-        expandedDirs.clear();
         workspaceTabActive = 'files';
         if (!tocVisible) toggleTOC();
-        buildTOC();
-        updateSidebarTabs();
-        await refreshFileTree();
+        await showWorkspaceFolder(folder);
     } catch (err) {
         console.error('Failed to open folder:', err);
     }
@@ -526,20 +606,7 @@ async function closeFolder() {
         console.error('Failed to clear workspace folder:', err);
         return;
     }
-    workspaceFolder = null;
-    expandedDirs.clear();
-    workspaceFileIndex = [];
-    workspaceTabActive = 'outline';
-    const tree = document.getElementById('file-tree');
-    if (tree) tree.innerHTML = '';
-    const searchResults = document.getElementById('search-results');
-    if (searchResults) searchResults.innerHTML = '';
-    const searchInput = document.getElementById('search-input');
-    if (searchInput) searchInput.value = '';
-    const searchStatus = document.getElementById('search-status');
-    if (searchStatus) searchStatus.hidden = true;
-    updateSidebarTabs();
-    buildTOC();
+    await showWorkspaceFolder(null);
 }
 
 // --- Quick switcher (Cmd+O with a workspace folder) ---
@@ -637,13 +704,23 @@ async function runWorkspaceSearch(query) {
         row.appendChild(loc);
         row.appendChild(preview);
         row.title = `${hit.name}:${hit.line}`;
-        row.addEventListener('click', async () => {
-            await openFile(hit.path);
-            if (query.trim()) findBar.open(query.trim());
-        });
+        row.addEventListener('click', () => openSearchHit(hit, hits, query.trim()));
         frag.appendChild(row);
     }
     results.appendChild(frag);
+}
+
+/** Open a hit's file with the find bar on the match the hit stands for. */
+async function openSearchHit(hit, hits, query) {
+    await openFile(hit.path);
+    if (currentFilePath !== hit.path) return; // another file was opened meanwhile
+    findBar.open(query);
+    const inFile = hits.filter(h => h.path === hit.path);
+    const index = matchForSearchHit(inFile.map(h => h.preview), inFile.indexOf(hit), query, findContexts());
+    if (index < 0) return;
+    currentFindIndex = index;
+    findBar.contentChanged(); // counts again, keeping this position
+    setActiveFindSpan(true);
 }
 
 /** Cmd+Shift+F: reveal the sidebar's Search tab (workspace required). */
@@ -807,37 +884,49 @@ function toggleTOC() {
     updateViewMenuState();
 }
 
+// Opens can overlap when one file is slow to load: only the newest may touch
+// the window. openingPath is the file it is loading, null once shown.
+let openSequence = 0;
+let openingPath = null;
+// Registrations go out one at a time, so the last one Rust sees is the newest.
+let trackingQueue = Promise.resolve();
+
 async function openFile(filePath) {
     if (!filePath) {
         filePath = await invoke('open_file_dialog');
         if (!filePath) return;
     }
-    
+
+    const sequence = ++openSequence;
+    const superseded = () => sequence !== openSequence;
+    openingPath = filePath;
     try {
         // Register in-window opens (welcome recents, dialog, workspace tree)
         // before rendering: open_tracked_file grants recents access and keeps
         // window registry / session / recents tracking correct for this window.
         if (filePath !== lastTrackedPath) {
-            try {
-                await invoke('open_tracked_file', { path: filePath });
-            } catch (e) {
-                console.error('Failed to register file open:', e);
-            }
             lastTrackedPath = filePath;
+            trackingQueue = trackingQueue
+                .then(() => invoke('open_tracked_file', { path: filePath }))
+                .catch((e) => console.error('Failed to register file open:', e));
         }
+        await trackingQueue;
+        if (superseded()) return;
 
-        currentKind = kindFromPath(filePath) || KIND_MARKDOWN;
+        const kind = kindFromPath(filePath) || KIND_MARKDOWN;
+        const sameFile = currentFilePath === filePath;
 
         // Preserve scroll anchor if reloading same file
         let anchor = null;
-        if (currentKind !== KIND_PDF && currentFilePath && currentFilePath === filePath && contentEl) {
+        if (kind !== KIND_PDF && sameFile && contentEl) {
             anchor = scrollSync.top();
         }
         let html;
         let usedPdf = false;
-        if (currentKind === KIND_PDF) {
+        if (kind === KIND_PDF) {
             try {
                 const b64 = await invoke('read_file_bytes_b64', { path: filePath });
+                if (superseded()) return;
                 const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
                 const blob = new Blob([bytes], { type: 'application/pdf' });
                 if (currentPdfUrl) {
@@ -862,7 +951,9 @@ async function openFile(filePath) {
                 html = `<div class="markdown-body"><pre style="color: var(--danger, #c00); white-space: pre-wrap;">${escapeHtml(String(msg))}</pre></div>`;
             }
         }
+        if (superseded()) return;
 
+        currentKind = kind;
         currentFilePath = filePath;
         // A full swap (file/kind switches drive sidebar visibility and labels)
         // or a changed heading outline rebuilds the table of contents inside
@@ -886,21 +977,17 @@ async function openFile(filePath) {
         if (!usedPdf) attachLinkInterceptor();
         // Update edit button availability based on file writability
         currentWritable = await updateEditButtonState();
+        if (superseded()) return;
         updateFindButtonState();
         updateExportButtonState();
         updateTreeActiveFile();
-        // Restore scroll position only after a full swap; patches leave the
-        // scroll untouched and the percent-based anchor would jolt it.
-        if (fullSwap) scrollSync.scrollTo(anchor);
-
-        // Ensure window title reflects the opened file (overrides default index.html title)
-        try {
-            const base = (String(currentFilePath).split(/[/\\]/).pop()) || '';
-            if (base) {
-                await appWindow.setTitle(`BoltPage - ${base}`);
-            }
-        } catch (e) {
-            console.warn('Failed to set window title:', e);
+        if (!sameFile) {
+            // Another document starts at its top, not where the last one was.
+            if (contentEl) scrollSync.programmatic(() => { contentEl.scrollTop = 0; });
+        } else if (fullSwap) {
+            // Restore scroll position only after a full swap; patches leave the
+            // scroll untouched and the percent-based anchor would jolt it.
+            scrollSync.scrollTo(anchor);
         }
 
         // Show the window only if it's not yet visible (first load)
@@ -918,6 +1005,8 @@ async function openFile(filePath) {
         
     } catch (err) {
         console.error('[DEBUG] Failed to open file:', err);
+    } finally {
+        if (!superseded()) openingPath = null;
     }
 }
 
@@ -942,10 +1031,67 @@ function getPreAndMetrics() {
     if (!lh) {
         lh = LINE_HEIGHT_FALLBACK_MULTIPLIER * parsePx(cs.fontSize || '16');
     }
-    // compute pre's top relative to the scrolling container
-    const preTop = offsetTopWithin(contentEl, pre);
-    cachedPreMetrics = { pre, lineHeight: lh, preTop };
+    // The first line's top within the scrolled content
+    const preTop = pre.getBoundingClientRect().top + parseFloat(cs.paddingTop)
+        - contentEl.getBoundingClientRect().top + contentEl.scrollTop;
+    const lines = currentKind === KIND_TXT
+        ? wrappedLines(pre, lh)
+        // Highlighted source never wraps: every line is one row.
+        : { topOf: (line) => (line - 1) * lh, at: (offset) => Math.floor(offset / lh) + 1 };
+    cachedPreMetrics = { pre, lines, preTop };
     return cachedPreMetrics;
+}
+
+/**
+ * Line positions in a text file, whose long lines wrap to several rows.
+ * topOf(line) and at(offset) are measured from the first line's top.
+ */
+function wrappedLines(pre, lineHeight) {
+    // Where each line starts: a text node (find highlights split them) and an
+    // offset into it.
+    const starts = [];
+    const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
+    let lineOpen = false;
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const text = node.nodeValue;
+        for (let from = 0; from < text.length;) {
+            if (!lineOpen) starts.push([node, from]);
+            const end = text.indexOf('\n', from);
+            lineOpen = end === -1;
+            from = lineOpen ? text.length : end + 1;
+        }
+    }
+    const range = document.createRange();
+    const rowTop = (i) => {
+        const [node, offset] = starts[i];
+        range.setStart(node, offset);
+        range.setEnd(node, offset + 1);
+        const rect = range.getBoundingClientRect();
+        return rect.height ? rect.top : null;
+    };
+    // An empty line may have no box of its own; it is one row above the next.
+    const absoluteTop = (i) => {
+        for (let next = i; next < starts.length; next++) {
+            const top = rowTop(next);
+            if (top !== null) return top - (next - i) * lineHeight;
+        }
+        return pre.getBoundingClientRect().bottom;
+    };
+    const topOf = (line) => {
+        const i = Math.min(Math.max(1, line), starts.length) - 1;
+        return i <= 0 ? 0 : absoluteTop(i) - absoluteTop(0);
+    };
+    const at = (offset) => {
+        let low = 1;
+        let high = Math.max(1, starts.length);
+        while (low < high) {
+            const mid = Math.ceil((low + high) / 2);
+            if (topOf(mid) <= offset + 0.5) low = mid;
+            else high = mid - 1;
+        }
+        return low;
+    };
+    return { topOf, at };
 }
 
 const scrollSync = createScrollSync({
@@ -956,8 +1102,7 @@ const scrollSync = createScrollSync({
         topLine() {
             const m = getPreAndMetrics();
             if (!m) return null;
-            const offset = Math.max(0, contentEl.scrollTop - m.preTop);
-            return Math.floor(offset / m.lineHeight) + 1;
+            return m.lines.at(Math.max(0, contentEl.scrollTop - m.preTop));
         },
         topPercent() {
             const maxScroll = Math.max(1, contentEl.scrollHeight - contentEl.clientHeight);
@@ -966,7 +1111,7 @@ const scrollSync = createScrollSync({
         scrollToLine(line) {
             const m = getPreAndMetrics();
             if (!m) return false;
-            contentEl.scrollTop = m.preTop + (Math.max(1, line) - 1) * m.lineHeight;
+            contentEl.scrollTop = m.preTop + m.lines.topOf(Math.max(1, line));
         },
         scrollToPercent(percent) {
             const scrollableHeight = contentEl.scrollHeight - contentEl.clientHeight;
@@ -980,22 +1125,17 @@ const scrollSync = createScrollSync({
     clock: window,
 });
 
-function offsetTopWithin(container, el) {
-    let y = 0;
-    let node = el;
-    while (node && node !== container) {
-        y += node.offsetTop || 0;
-        node = node.offsetParent;
-    }
-    return y;
-}
-
-async function refreshFile() {
-    if (currentFilePath) {
+/** Show the file as it is on disk now. Images are only read again when the
+ *  user asks: this also runs on every save. */
+async function refreshFile({ reloadImages = false } = {}) {
+    if (!currentFilePath) return;
+    // Another file is on its way in; reloading this one would replace it.
+    if (!openingPath || openingPath === currentFilePath) {
         await openFile(currentFilePath);
-        // Clear the refresh indicator
-        document.getElementById('refresh-indicator').classList.remove('show');
+        if (reloadImages) await loadLocalImages(previewContainer, { again: true });
     }
+    // Clear the refresh indicator
+    document.getElementById('refresh-indicator').classList.remove('show');
 }
 
 // Make refreshFile available globally for editor to call
@@ -1005,11 +1145,11 @@ window.refreshFile = refreshFile;
 let bufferRenderBusy = false;
 let bufferRenderPending = null;
 
-async function renderBufferToPreview(kind, content) {
+async function renderBufferToPreview(path, kind, content) {
     // Single-flight with latest-pending: renders can't interleave, and only
     // the newest buffered keystroke matters.
     if (bufferRenderBusy) {
-        bufferRenderPending = { kind, content };
+        bufferRenderPending = { path, kind, content };
         return;
     }
     bufferRenderBusy = true;
@@ -1022,6 +1162,7 @@ async function renderBufferToPreview(kind, content) {
             if (kind === KIND_JSON || kind === KIND_YAML) return;
             throw err;
         }
+        if (currentFilePath !== path) return; // switched away meanwhile
         previewPatcher.patch(html);
     } catch (err) {
         console.warn('On-type preview render failed:', err);
@@ -1030,7 +1171,7 @@ async function renderBufferToPreview(kind, content) {
         if (bufferRenderPending) {
             const next = bufferRenderPending;
             bufferRenderPending = null;
-            renderBufferToPreview(next.kind, next.content);
+            renderBufferToPreview(next.path, next.kind, next.content);
         }
     }
 }
@@ -1138,7 +1279,7 @@ async function updateEditButtonState() {
         const writable = await invoke('is_writable', { path: currentFilePath });
         if (writable) {
             editBtn.removeAttribute('disabled');
-            editBtn.title = 'Edit (Ctrl+E)';
+            editBtn.title = platformShortcuts('Edit (Ctrl+E)');
         } else {
             editBtn.setAttribute('disabled', 'true');
             editBtn.title = 'This file is write-protected';
@@ -1158,10 +1299,24 @@ function isEditableType(filePath) {
 }
 
 function setupEventListeners() {
+    // Paper cannot be unfolded: collapsed sections are open while printing.
+    window.addEventListener('beforeprint', () => {
+        for (const el of previewContainer.querySelectorAll('details:not([open])')) {
+            el.open = true;
+            el.dataset.bpOpenedToPrint = '';
+        }
+    });
+    window.addEventListener('afterprint', () => {
+        for (const el of previewContainer.querySelectorAll('details[data-bp-opened-to-print]')) {
+            el.open = false;
+            delete el.dataset.bpOpenedToPrint;
+        }
+    });
+
     // Toolbar buttons
     document.getElementById('open-btn').addEventListener('click', () => openFile());
     document.getElementById('new-btn').addEventListener('click', createNewMarkdownFile);
-    document.getElementById('refresh-btn').addEventListener('click', refreshFile);
+    document.getElementById('refresh-btn').addEventListener('click', () => refreshFile({ reloadImages: true }));
     document.getElementById('theme-btn').addEventListener('click', toggleThemeMenu);
     const fontSizeDecreaseBtn = document.getElementById('font-size-decrease-btn');
     const fontSizeIncreaseBtn = document.getElementById('font-size-increase-btn');
@@ -1241,7 +1396,7 @@ const commands = createCommands([
       action: () => invoke('create_new_window_command').catch(err => console.error('Failed to create new window:', err)) },
     { id: 'ws-search',   keys: 'Mod+Shift+F', label: 'Search in Workspace…', listed: () => !!workspaceFolder, action: () => openWorkspaceSearch() },
     { id: 'close-folder',                     label: 'Close Folder',      available: () => !!workspaceFolder, action: () => closeFolder() },
-    { id: 'refresh',     keys: 'Mod+R',       label: 'Refresh',              listed: () => !!currentFilePath, action: () => refreshFile() },
+    { id: 'refresh',     keys: 'Mod+R',       label: 'Refresh',              listed: () => !!currentFilePath, action: () => refreshFile({ reloadImages: true }) },
     { id: 'toggle-sidebar',                   label: 'Toggle Sidebar',                                        action: () => toggleTOC() },
     { id: 'find',        keys: 'Mod+F',       menu: EVENT_MENU_FIND,      label: 'Find…',
       available: notPdf, listed: hasTextFile, action: () => findBar.open() },
@@ -1270,7 +1425,7 @@ const commands = createCommands([
     { id: 'theme-menu',  keys: 'Mod+T',       action: () => toggleThemeMenu() },
     { id: 'select-all',  keys: 'Mod+A',       action: () => selectAllDocument() },
     { id: 'palette',     keys: 'Mod+K Mod+P', menu: EVENT_MENU_COMMAND_PALETTE, action: () => openPalette() },
-], { mac: true, hasFocus: () => document.hasFocus() });
+], { mac: IS_MAC, hasFocus: () => document.hasFocus() });
 
 function ensureCommandPalette() {
     if (commandPalette) return commandPalette;
@@ -1304,7 +1459,8 @@ function selectAllDocument() {
 
 function isAllowedExternalUrl(url) {
     try {
-        const u = new URL(url, 'http://placeholder');
+        // No base: an anchor or a relative path is not an external URL.
+        const u = new URL(url);
         return u.protocol === 'http:' || u.protocol === 'https:';
     } catch (_) {
         return false;
@@ -1320,6 +1476,12 @@ function navigateToAnchor(rawName) {
     try { name = decodeURIComponent(rawName); } catch (_) { name = rawName; }
     const target = document.getElementById('md-' + name);
     if (target) scrollContentToHeading(target);
+    else reportDeadLink('No such section in this document');
+}
+
+/** Say why a click on a link went nowhere. */
+function reportDeadLink(reason) {
+    flashStatus(String(reason), 'warning', 5000);
 }
 
 /** Resolve a relative link against the current document and open it in-window.
@@ -1328,45 +1490,59 @@ async function openRelativeLink(href) {
     if (!currentFilePath || currentKind === KIND_PDF) return;
     try {
         const resolved = await invoke('resolve_doc_link', { base: currentFilePath, href });
-        if (resolved) await openFile(resolved);
+        if (!resolved) return;
+        await openFile(resolved);
+        const fragment = href.split('#')[1];
+        if (fragment && currentFilePath === resolved) navigateToAnchor(fragment);
     } catch (err) {
         console.warn('Cannot open link:', href, err);
+        reportDeadLink(`Link not opened: ${err?.message || err}`);
     }
 }
 
 /**
- * Swap relative <img> sources for data: URIs read through Rust (the webview
- * origin can't reach the filesystem; CSP allows data: images). Scoped to
- * inserted nodes, concurrent across images, keyed to the doc path so a
- * mid-flight file switch can't paint stale images.
+ * Swap relative image sources (<img src>, <picture> <source srcset>) for data:
+ * URIs read through Rust (the webview origin can't reach the filesystem; CSP
+ * allows data: images). Scoped to inserted nodes, concurrent across images,
+ * keyed to the doc path so a mid-flight file switch can't paint stale images.
+ * With `again`, images already swapped in are read from disk once more.
  */
-async function hydrateLocalImages(scope) {
+async function loadLocalImages(scope, { again = false } = {}) {
     if (!currentFilePath || currentKind === KIND_PDF) return;
     const docPath = currentFilePath;
-    const imgs = collectRenderTargets(scope, 'img').filter(img => {
-        const src = img.getAttribute('src') || '';
-        return src && !/^(data:|blob:|https?:)/i.test(src);
-    });
-    if (!imgs.length) return;
+    const images = [];
+    for (const el of collectRenderTargets(scope, 'img, picture > source')) {
+        const attribute = el.tagName === 'SOURCE' ? 'srcset' : 'src';
+        const src = (again && el.dataset.bpSrc) || el.getAttribute(attribute) || '';
+        if (src && !/^(data:|blob:|https?:)/i.test(src)) {
+            images.push({ el, attribute, src });
+        } else if (el.tagName === 'SOURCE' && !/^data:/i.test(src)) {
+            // The CSP blocks remote images; without this source the picture
+            // falls back to one that may load.
+            el.remove();
+        }
+    }
+    if (!images.length) return;
     // Small worker pool: each load can move a ~27MB base64 payload over IPC,
     // so an image-heavy document must not fire them all at once.
     const MAX_CONCURRENT_IMAGE_LOADS = 4;
     let next = 0;
     const worker = async () => {
-        while (next < imgs.length) {
-            const img = imgs[next++];
-            const src = img.getAttribute('src');
+        while (next < images.length) {
+            const { el, attribute, src } = images[next++];
             try {
                 const asset = await invoke('load_doc_asset', { base: docPath, src });
                 if (currentFilePath !== docPath) return;
-                img.src = `data:${asset.mime};base64,${asset.data_b64}`;
+                el.dataset.bpSrc = src;
+                el.setAttribute(attribute, `data:${asset.mime};base64,${asset.data_b64}`);
             } catch (err) {
-                img.title = String(err);
+                if (el.tagName === 'SOURCE') el.remove();
+                else el.title = String(err);
             }
         }
     };
     await Promise.all(
-        Array.from({ length: Math.min(MAX_CONCURRENT_IMAGE_LOADS, imgs.length) }, worker)
+        Array.from({ length: Math.min(MAX_CONCURRENT_IMAGE_LOADS, images.length) }, worker)
     );
 }
 
@@ -1387,12 +1563,19 @@ function attachLinkInterceptor() {
                 await invoke('plugin:opener|open_url', { url: href });
             } catch (err) {
                 console.error('Failed to open external link:', err);
+                reportDeadLink(`Link not opened: ${err?.message || err}`);
             }
-        } else if (href.startsWith('#')) {
+            return;
+        }
+        const scheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.exec(href);
+        if (href.startsWith('#')) {
             navigateToAnchor(href.slice(1));
-        } else if (href && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(href)) {
+        } else if (scheme) {
+            // Only web links leave the app.
+            reportDeadLink(`Link not opened: ${scheme[0]} links are blocked`);
+        } else if (href) {
             // Relative path: resolve against the current document (Rust
-            // validates containment and grants). Other schemes stay blocked.
+            // validates containment and grants).
             await openRelativeLink(href);
         }
     });
@@ -1465,6 +1648,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   let filePath = null;
   try {
 
+        localizeShortcutLabels(document);
         setupEventListeners();
         attachLinkInterceptor();
         attachRichCopyHandler();
@@ -1500,18 +1684,12 @@ window.addEventListener('DOMContentLoaded', async () => {
         }
 
         // Listen for file change events -- auto-refresh the preview
-        await listen(EVENT_FILE_CHANGED, async () => {
+        await listen(EVENT_FILE_CHANGED, async (event) => {
+            if (event.payload !== currentFilePath) return;
             const indicator = document.getElementById('refresh-indicator');
             if (indicator) indicator.classList.add('show');
-            const pill = document.getElementById('update-status');
-            if (pill) setBadgeState(pill, 'Updated', 'accent', false);
             await refreshFile();
-            if (pill) {
-                clearTimeout(updateStatusTimeout);
-                updateStatusTimeout = setTimeout(() => {
-                    setBadgeState(pill, '', null, true);
-                }, 2500);
-            }
+            flashStatus('Updated', 'accent');
         });
 
         // Render unsaved editor buffers on type (ahead of autosave + watcher).
@@ -1520,7 +1698,7 @@ window.addEventListener('DOMContentLoaded', async () => {
             if (!currentFilePath || p.source === appWindow.label) return;
             if (p.file_path !== currentFilePath) return;
             if (currentKind === KIND_PDF) return;
-            renderBufferToPreview(p.kind, p.content);
+            renderBufferToPreview(p.file_path, p.kind, p.content);
         });
 
         // Refresh once when this file's editor window closes, so the preview
@@ -1535,6 +1713,15 @@ window.addEventListener('DOMContentLoaded', async () => {
             if (now - lastEditorClosedAt < 500) return;
             lastEditorClosedAt = now;
             await refreshFile();
+        });
+
+        await listen(EVENT_WORKSPACE_CHANGED, (event) => showWorkspaceFolder(event.payload));
+
+        // An editor showing this file asks for an export (it has just saved).
+        await listen(EVENT_EXPORT_REQUESTED, async (event) => {
+            if (event.payload?.window !== appWindow.label) return;
+            await refreshFile();
+            await exportHtml();
         });
 
         // Menu events that run commands
@@ -1595,8 +1782,54 @@ function attachPreviewScrollSync() {
 }
 
 // --- Find bar (preview): matches are wrapped in highlight spans ---
-let findSpans = [];
+// Matches are looked for in the text as it reads, so one may run through
+// several elements (`hello **world**`) and then has several spans.
+let findSpans = []; // per match, the spans that cover it
 let currentFindIndex = -1;
+// What the last search ran on, its line breaks intact, for the text around
+// each match.
+let findText = '';
+let findMatches = [];
+
+// Elements that do not interrupt the text around them. Anything else (a
+// paragraph, a table cell, a list item) starts a new stretch of text.
+const INLINE_TAGS = new Set(['A', 'ABBR', 'B', 'BDI', 'BDO', 'CITE', 'CODE', 'DEL', 'DFN', 'EM', 'I', 'INS',
+    'KBD', 'MARK', 'Q', 'S', 'SAMP', 'SMALL', 'SPAN', 'STRIKE', 'STRONG', 'SUB', 'SUP', 'TIME', 'TT', 'U', 'VAR']);
+
+/** The document's visible text, and the text nodes it came from. */
+function collectFindText() {
+    const segments = []; // { node, start }: node's text begins at text[start]
+    let text = '';
+    let source = ''; // the same characters, with the source's line breaks
+    let lastBlock = null;
+    const walker = document.createTreeWalker(previewContainer, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+        acceptNode(node) {
+            if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
+            // Diagrams, and the hidden MathML copy of rendered math.
+            if (node.matches('script, style, svg, .katex-mathml')) return NodeFilter.FILTER_REJECT;
+            return node.tagName === 'BR' ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+        },
+    });
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (node.nodeType !== Node.TEXT_NODE) {
+            text += '\n';
+            source += '\n';
+            continue;
+        }
+        let block = node.parentElement;
+        while (block !== previewContainer && INLINE_TAGS.has(block.tagName)) block = block.parentElement;
+        if (block !== lastBlock) {
+            text += '\n';
+            source += '\n';
+        }
+        lastBlock = block;
+        segments.push({ node, start: text.length });
+        // Outside <pre>, a line break in the source reads as a space.
+        text += block.closest('pre') ? node.nodeValue : node.nodeValue.replace(/\s/g, ' ');
+        source += node.nodeValue;
+    }
+    return { text, source, segments };
+}
 
 function highlightFindMatches(query, { matchCase, wholeWord, keepPosition }) {
     const keptIndex = currentFindIndex;
@@ -1606,42 +1839,36 @@ function highlightFindMatches(query, { matchCase, wholeWord, keepPosition }) {
     const regex = buildFindRegex(query, { matchCase, wholeWord });
     if (!regex) return 0;
 
-    // Collect text nodes first so we can mutate without confusing the walker.
-    const textNodes = [];
-    const walker = document.createTreeWalker(previewContainer, NodeFilter.SHOW_TEXT, {
-        acceptNode(node) {
-            if (!node.nodeValue) return NodeFilter.FILTER_REJECT;
-            const parent = node.parentNode;
-            if (!parent) return NodeFilter.FILTER_REJECT;
-            const tag = parent.nodeName;
-            if (tag === 'SCRIPT' || tag === 'STYLE') return NodeFilter.FILTER_REJECT;
-            if (parent.classList && parent.classList.contains('find-match')) return NodeFilter.FILTER_REJECT;
-            return NodeFilter.FILTER_ACCEPT;
-        },
-    });
-    let n;
-    while ((n = walker.nextNode())) textNodes.push(n);
+    const { text, source, segments } = collectFindText();
+    const matches = collectFindMatches(text, regex);
+    findText = source;
+    findMatches = matches;
+    findSpans = matches.map(() => []);
 
-    for (const node of textNodes) {
-        const matches = collectFindMatches(node.nodeValue, regex);
-        if (!matches.length) continue;
-        const parent = node.parentNode;
-        if (!parent) continue;
-        const text = node.nodeValue;
+    let first = 0; // the first match that may reach into this segment
+    for (const { node, start } of segments) {
+        const value = node.nodeValue;
+        const end = start + value.length;
+        while (first < matches.length && matches[first].end <= start) first++;
+        if (first === matches.length) break;
+        if (matches[first].start >= end) continue;
         const frag = document.createDocumentFragment();
         let cursor = 0;
-        for (const m of matches) {
-            if (m.start > cursor) frag.appendChild(document.createTextNode(text.slice(cursor, m.start)));
+        for (let i = first; i < matches.length && matches[i].start < end; i++) {
+            const from = Math.max(0, matches[i].start - start);
+            const to = Math.min(value.length, matches[i].end - start);
+            if (from > cursor) frag.append(value.slice(cursor, from));
             const span = document.createElement('span');
             span.className = 'find-match';
-            span.textContent = text.slice(m.start, m.end);
-            frag.appendChild(span);
-            findSpans.push(span);
-            cursor = m.end;
+            span.textContent = value.slice(from, to);
+            frag.append(span);
+            findSpans[i].push(span);
+            cursor = to;
         }
-        if (cursor < text.length) frag.appendChild(document.createTextNode(text.slice(cursor)));
-        parent.replaceChild(frag, node);
+        if (cursor < value.length) frag.append(value.slice(cursor));
+        node.replaceWith(frag);
     }
+    if (matches.length) cachedPreMetrics = null; // it holds text nodes just replaced
 
     if (findSpans.length > 0) {
         currentFindIndex = keepPosition ? Math.min(Math.max(keptIndex, 0), findSpans.length - 1) : 0;
@@ -1650,17 +1877,29 @@ function highlightFindMatches(query, { matchCase, wholeWord, keepPosition }) {
     return findSpans.length;
 }
 
+/** The text before and after each match, for matchForSearchHit. */
+function findContexts() {
+    const REACH = 200;
+    return findMatches.map(({ start, end }) => ({
+        before: findText.slice(Math.max(0, start - REACH), start),
+        after: findText.slice(end, end + REACH),
+    }));
+}
+
 function setActiveFindSpan(scroll) {
-    findSpans.forEach((s, i) => s.classList.toggle('active', i === currentFindIndex));
-    const span = findSpans[currentFindIndex];
+    findSpans.forEach((spans, i) => {
+        for (const span of spans) span.classList.toggle('active', i === currentFindIndex);
+    });
+    const span = findSpans[currentFindIndex]?.[0];
     if (!span || !scroll) return;
     scrollSync.programmatic(() => span.scrollIntoView({ behavior: 'smooth', block: 'center' }));
 }
 
 function clearFindHighlights() {
+    findMatches = [];
     if (findSpans.length === 0) return;
     const parents = new Set();
-    for (const span of findSpans) {
+    for (const span of findSpans.flat()) {
         const parent = span.parentNode;
         if (!parent) continue;
         parent.replaceChild(document.createTextNode(span.textContent), span);
@@ -1668,6 +1907,7 @@ function clearFindHighlights() {
     }
     for (const p of parents) p.normalize();
     findSpans = [];
+    cachedPreMetrics = null;
 }
 
 const findBar = createFindBar({

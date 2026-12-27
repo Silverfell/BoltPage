@@ -10,10 +10,19 @@ import {
     createCommandPalette,
     isUrlLike,
     kindFromPath,
+    resolveFontStack,
+    IS_MAC,
+    localizeShortcutLabels,
 } from './shared.js';
 import {
     EVENT_FILE_CHANGED,
+    EVENT_EXPORT_REQUESTED,
+    EVENT_MENU_OPEN,
+    EVENT_MENU_OPEN_FOLDER,
+    EVENT_MENU_EXPORT_HTML,
     EVENT_MENU_CLOSE,
+    EVENT_MENU_UNDO,
+    EVENT_MENU_REDO,
     EVENT_MENU_FIND,
     EVENT_MENU_FIND_NEXT,
     EVENT_MENU_FIND_PREV,
@@ -53,6 +62,8 @@ import {
     history,
     defaultKeymap,
     historyKeymap,
+    undo as cmUndo,
+    redo as cmRedo,
     indentWithTab,
     codeFolding,
     foldGutter,
@@ -77,14 +88,19 @@ import {
 
 const { invoke } = window.__TAURI__.core;
 const { getCurrentWindow } = window.__TAURI__.window;
-const { listen } = window.__TAURI__.event;
+const { listen, emit } = window.__TAURI__.event;
 
 const appWindow = getCurrentWindow();
 let currentFilePath = null;
 let currentFileKind = KIND_MARKDOWN;
 let editorView = null;
-// Owns load, dirty state, saves and external reloads; null without a file.
+// Owns load, dirty state, saves and external reloads; null without a file, or
+// with one that could not be read.
 let session = null;
+// Why the file could not be read; the editor is read-only then.
+let loadError = null;
+// What Rust was last told about unsaved text (a quit waits for it).
+let reportedUnsaved = false;
 let previewWindow = null;
 let wordWrapEnabled = false;
 let showLineNumbers = true;
@@ -128,10 +144,11 @@ function buildEditorExtensions() {
         gutterCompartment.of(showLineNumbers ? [lineNumbers(), foldGutter()] : []),
         wrapCompartment.of(wordWrapEnabled ? EditorView.lineWrapping : []),
         // GFM-flavored base so strikethrough/tables/task lists highlight.
-        markdown({ base: markdownLanguage }),
+        markdown({ base: markdownLanguage, pasteURLAsLink: canFormat() }),
         syntaxHighlighting(classHighlighter),
         search(),
-        placeholder('Start typing...'),
+        placeholder(loadError ? `This file cannot be edited. ${loadError}` : 'Start typing...'),
+        loadError ? [EditorState.readOnly.of(true), EditorView.editable.of(false)] : [],
         EditorView.contentAttributes.of({ spellcheck: 'true', autocapitalize: 'sentences' }),
         EditorView.domEventHandlers({ paste: handleEditorPaste }),
         // markdownKeymap must precede defaultKeymap: its Enter (continue
@@ -436,6 +453,14 @@ function updateStatus(status) {
     setBadgeState(statusBadge, status, tone, false);
 }
 
+/** Tell Rust when unsaved text appears or is gone. */
+function reportUnsaved() {
+    const unsaved = session.dirty;
+    if (unsaved === reportedUnsaved) return;
+    reportedUnsaved = unsaved;
+    invoke('set_unsaved', { unsaved }).catch(err => console.error('Failed to report unsaved text:', err));
+}
+
 // Resolves to 'persisted' when the buffer is on disk (or there is no file),
 // 'failed' when the write failed. Callers that close the window must honor it.
 function saveEditor() {
@@ -568,9 +593,11 @@ async function insertPastedImage(view, blob) {
     }
 }
 
-/** Paste image → save to assets/; paste URL over a non-empty selection → auto-link. */
+/** Paste image → save to assets/; paste URL over a non-empty selection → auto-link.
+ *  Markdown only: elsewhere a link would be stray text. */
 function handleEditorPaste(e, view) {
-    if (currentFileKind === KIND_MARKDOWN && currentFilePath && e.clipboardData) {
+    if (!canFormat()) return false;
+    if (currentFilePath && e.clipboardData) {
         const pastableTypes = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
         for (const item of e.clipboardData.items) {
             if (item.kind === 'file' && pastableTypes.includes(item.type)) {
@@ -684,7 +711,10 @@ async function initialize() {
                 setText: setBufferText,
             },
             clock: window,
-            onStatus: updateStatus,
+            onStatus: (status) => {
+                updateStatus(status);
+                reportUnsaved();
+            },
             // Notify preview window to refresh (fire-and-forget; don't steal focus)
             onWrite: () => {
                 if (previewWindow) invoke('refresh_preview', { window: previewWindow }).catch(() => {});
@@ -693,11 +723,12 @@ async function initialize() {
         try {
             initialDoc = await session.load();
             loadStatus = 'Loaded';
-
-            const filename = currentFilePath.split(/[/\\]/).pop();
-            appWindow.setTitle(`BoltPage Editor - ${filename}`);
         } catch (err) {
+            // Without the file's text there is nothing to edit, and saving
+            // would replace the file: no session, and a read-only view.
             console.error('Failed to load file:', err);
+            session = null;
+            loadError = String(err);
             loadStatus = 'Error loading file';
         }
     }
@@ -710,6 +741,7 @@ async function initialize() {
 // Set up event listeners
 document.addEventListener('DOMContentLoaded', async () => {
   try {
+    localizeShortcutLabels(document);
     await initialize();
 
     // Watch the file so external edits surface in the editor too (the preview
@@ -724,8 +756,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         } catch (err) {
             console.error('Failed to start editor file watcher:', err);
         }
-        await listen(EVENT_FILE_CHANGED, () => {
-            session.externalChange();
+        await listen(EVENT_FILE_CHANGED, (event) => {
+            if (session && event.payload === currentFilePath) session.externalChange();
         });
     }
 
@@ -758,18 +790,26 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     // Use Tauri's onCloseRequested so we can reliably await the async save
     // before allowing the window to close (beforeunload cannot await).
+    let closing = false;
     await appWindow.onCloseRequested(async (event) => {
         event.preventDefault();
-        // Save failed (disk full, permission, file replaced): keep the window
-        // and the unsaved buffer rather than discarding edits. The session
-        // already set the "Error saving" badge.
-        // An edit typed while the preview is being notified makes the
-        // session dirty again, so save until nothing is left to write.
-        do {
-            if ((await saveEditor()) !== 'persisted') return;
-            await notifyPreviewEditorClosed();
-        } while (session && session.dirty);
-        appWindow.destroy();
+        if (closing) return;
+        closing = true;
+        try {
+            // An edit typed while the preview is being notified makes the
+            // session dirty again, so save until nothing is left to write.
+            for (;;) {
+                // Save failed (disk full, permission, file deleted): keep the
+                // window and the text unless the user gives them up.
+                const saved = (await saveEditor()) === 'persisted';
+                if (!saved && !(await invoke('confirm_discard'))) return;
+                await notifyPreviewEditorClosed();
+                if (!saved || !session || !session.dirty) break;
+            }
+            appWindow.destroy();
+        } finally {
+            closing = false;
+        }
     });
 
   } catch (error) {
@@ -805,9 +845,15 @@ function selectFirstMatch() {
     }));
 }
 
+/** The bar searches for the text as typed; without `literal`, CM reads a
+ *  backslash in it as the start of an escape. */
+function literalQuery(config) {
+    return new SearchQuery({ literal: true, ...config });
+}
+
 /** Put the replace text into CM's search state, where replaceNext/replaceAll read it. */
 function setReplaceText(text) {
-    currentQuery = new SearchQuery({
+    currentQuery = literalQuery({
         search: currentQuery.search,
         caseSensitive: currentQuery.caseSensitive,
         wholeWord: currentQuery.wholeWord,
@@ -828,7 +874,7 @@ const findBar = createFindBar({
     adapter: {
         available: () => !!editorView,
         search(query, { matchCase, wholeWord, keepPosition }) {
-            const next = new SearchQuery({
+            const next = literalQuery({
                 search: query,
                 caseSensitive: matchCase,
                 wholeWord,
@@ -870,11 +916,69 @@ const findBar = createFindBar({
 });
 
 // --- Commands (editor): keys, menu events and palette entries ---
+const canFormat = () => currentFileKind === KIND_MARKDOWN && !loadError;
+
+/** Print the whole text: the editor's own page holds only the lines in view,
+ *  so @media print in editor.css shows this copy instead. */
+async function printDocument() {
+    let copy = document.getElementById('print-copy');
+    if (!copy) {
+        copy = document.createElement('pre');
+        copy.id = 'print-copy';
+        document.body.appendChild(copy);
+    }
+    copy.textContent = editorView.state.doc.toString();
+    try {
+        await invoke('print_current_window');
+    } catch (err) {
+        console.error('Print failed:', err);
+        updateStatus('Error printing');
+    }
+}
+
+/** Export through a viewer showing this file, which has the math and diagrams
+ *  rendered; without one they are exported as source. */
+async function exportHtml() {
+    if ((await saveEditor()) !== 'persisted') return;
+    try {
+        const windows = await invoke('get_all_windows');
+        const viewer = windows.find(w => w.label.startsWith('markdown-') && w.file_path === currentFilePath);
+        if (viewer) {
+            await emit(EVENT_EXPORT_REQUESTED, { window: viewer.label });
+            return;
+        }
+        const saved = await invoke('save_html_export', {
+            path: currentFilePath,
+            theme: appearance.get('theme'),
+            documentFontStack: resolveFontStack('document', appearance.get('documentFont')),
+            rendered: [],
+        });
+        if (saved) updateStatus('Export saved');
+    } catch (err) {
+        console.error('HTML export failed:', err);
+        updateStatus('Error exporting');
+    }
+}
+
+/** A new viewer window opens on the Files tab of the folder just picked. */
+async function openFolder() {
+    if (await invoke('open_folder_dialog')) await invoke('create_new_window_command');
+}
+
+function undoOrRedo(name, run) {
+    const active = document.activeElement;
+    if (active && active.tagName === 'INPUT') document.execCommand(name);
+    else run(editorView);
+}
+
 // Palette order is table order. Cmd+K is reserved as the chord prefix
 // (Cmd+K Cmd+P); Insert Link binds to Cmd+Shift+U to avoid the 400ms
 // chord-timeout latency.
 const commands = createCommands([
     { id: 'save',      keys: 'Mod+S',                                           label: 'Save',                   action: () => saveEditor() },
+    { id: 'open',      keys: 'Mod+O',       menu: EVENT_MENU_OPEN,               label: 'Open File…',             action: () => invoke('open_file_in_new_window').catch(console.error) },
+    { id: 'open-folder', keys: 'Mod+Shift+O', menu: EVENT_MENU_OPEN_FOLDER,      label: 'Open Folder…',           action: () => openFolder().catch(console.error) },
+    { id: 'export-html', keys: 'Mod+Shift+E', menu: EVENT_MENU_EXPORT_HTML,      label: 'Export as HTML…',        action: () => exportHtml() },
     // onCloseRequested handles the save
     { id: 'close',     keys: 'Mod+W',       menu: EVENT_MENU_CLOSE,              label: 'Close Window',           action: () => appWindow.close() },
     { id: 'find',      keys: 'Mod+F',       menu: EVENT_MENU_FIND,               label: 'Find…',                  action: () => findBar.open() },
@@ -882,17 +986,18 @@ const commands = createCommands([
     { id: 'find-prev', keys: 'Mod+Shift+G', menu: EVENT_MENU_FIND_PREV,          label: 'Find Previous',          action: () => findBar.previous() },
     { id: 'replace',   keys: 'Mod+Alt+F',   menu: EVENT_MENU_FIND_REPLACE,       label: 'Find and Replace…',      action: () => findBar.openReplace() },
     { id: 'use-sel',   keys: 'Mod+E',       menu: EVENT_MENU_FIND_USE_SELECTION, label: 'Use Selection for Find', action: () => findBar.useSelection() },
-    { id: 'bold',      keys: 'Mod+B',       menu: EVENT_MENU_FORMAT_BOLD,        label: 'Bold',                   action: () => cmToggleWrap(editorView, '**', '**') },
-    { id: 'italic',    keys: 'Mod+I',       menu: EVENT_MENU_FORMAT_ITALIC,      label: 'Italic',                 action: () => cmToggleWrap(editorView, '*', '*') },
-    { id: 'link',      keys: 'Mod+Shift+U', menu: EVENT_MENU_FORMAT_LINK,        label: 'Insert Link…',           action: () => cmInsertLink(editorView) },
-    { id: 'strike',    keys: 'Mod+Shift+K', menu: EVENT_MENU_FORMAT_STRIKE,      label: 'Strikethrough',          action: () => cmToggleWrap(editorView, '~~', '~~') },
+    { id: 'bold',      keys: 'Mod+B',       menu: EVENT_MENU_FORMAT_BOLD,        label: 'Bold',                   available: canFormat, action: () => cmToggleWrap(editorView, '**', '**') },
+    { id: 'italic',    keys: 'Mod+I',       menu: EVENT_MENU_FORMAT_ITALIC,      label: 'Italic',                 available: canFormat, action: () => cmToggleWrap(editorView, '*', '*') },
+    { id: 'link',      keys: 'Mod+Shift+U', menu: EVENT_MENU_FORMAT_LINK,        label: 'Insert Link…',           available: canFormat, action: () => cmInsertLink(editorView) },
+    { id: 'strike',    keys: 'Mod+Shift+K', menu: EVENT_MENU_FORMAT_STRIKE,      label: 'Strikethrough',          available: canFormat, action: () => cmToggleWrap(editorView, '~~', '~~') },
     { id: 'inspector', keys: 'Mod+Shift+I',                                      label: 'Toggle Inspector',       action: () => toggleInspector() },
     { id: 'line-nums',     label: 'Toggle Line Numbers', action: () => toggleLineNumbers() },
     { id: 'word-wrap',     label: 'Toggle Word Wrap',    action: () => toggleWordWrap() },
     { id: 'vim-mode',      label: () => `Vim Mode: ${vimModeEnabled ? 'Off' : 'On'}`, action: () => toggleVimMode() },
     { id: 'fold-all',      label: 'Fold All Headings',   action: () => { if (editorView) foldAll(editorView); } },
     { id: 'unfold-all',    label: 'Unfold All',          action: () => { if (editorView) unfoldAll(editorView); } },
-    // The native menu accelerators serve these two bindings.
+    // The native menu accelerators serve these three bindings.
+    { id: 'print',      keys: 'Mod+P',       native: true, menu: EVENT_MENU_PRINT, label: 'Print…', action: () => printDocument() },
     { id: 'new-window', keys: 'Mod+Shift+N', native: true, label: 'New Window', action: () => invoke('create_new_window_command').catch(console.error) },
     { id: 'new-file',   keys: 'Mod+N',       native: true, label: 'New File…',  action: () => invoke('create_new_markdown_file').catch(console.error) },
     { id: 'theme-light',   label: 'Theme: Light',        action: () => appearance.set('theme', 'light') },
@@ -901,9 +1006,10 @@ const commands = createCommands([
     { id: 'font-size-inc', label: 'Text Size: Increase', action: () => changeFontSize(1) },
     { id: 'font-size-dec', label: 'Text Size: Decrease', action: () => changeFontSize(-1) },
     // Not in the palette.
-    { id: 'print',   menu: EVENT_MENU_PRINT, action: () => window.print() },
+    { id: 'undo',    menu: EVENT_MENU_UNDO, action: () => undoOrRedo('undo', cmUndo) },
+    { id: 'redo',    menu: EVENT_MENU_REDO, action: () => undoOrRedo('redo', cmRedo) },
     { id: 'palette', keys: 'Mod+K Mod+P', menu: EVENT_MENU_COMMAND_PALETTE, action: () => openPalette() },
-], { mac: true, hasFocus: () => document.hasFocus() });
+], { mac: IS_MAC, hasFocus: () => document.hasFocus() });
 
 function ensureCommandPalette() {
     if (commandPalette) return commandPalette;

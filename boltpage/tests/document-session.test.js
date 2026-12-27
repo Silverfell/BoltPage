@@ -8,8 +8,8 @@ const AUTOSAVE_MS = 700;
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
 /**
- * A session over an in-memory disk, buffer and clock. `hold.write` /
- * `hold.format` make those calls wait in `held` until the test releases them.
+ * A session over an in-memory disk, buffer and clock. `hold.read`,
+ * `hold.write` and `hold.format` make those calls wait in `held` until the test releases them.
  */
 function harness({ kind = 'markdown', disk = '' } = {}) {
     const h = {
@@ -23,7 +23,7 @@ function harness({ kind = 'markdown', disk = '' } = {}) {
         failWrites: false,
         failReads: false,
         failFormat: false,
-        hold: { write: false, format: false },
+        hold: { read: false, write: false, format: false },
         held: [],
         now: 0,
         timers: [],
@@ -54,7 +54,9 @@ function harness({ kind = 'markdown', disk = '' } = {}) {
         kind,
         read: async () => {
             if (h.failReads) throw new Error('read failed');
-            return h.disk;
+            const text = h.disk;
+            await maybeHold('read');
+            return text;
         },
         write: async (content) => {
             h.writes += 1;
@@ -339,6 +341,31 @@ test('CRLF line endings survive a save', async () => {
     assert.equal(lf.disk, 'a\nb\nc\n');
 });
 
+test('a file mixing line ends keeps them outside the edited lines', async () => {
+    const h = await loaded({ disk: 'a\r\nb\nc\r\nd\r\ne\n' });
+    assert.equal(h.text, 'a\nb\nc\nd\ne\n');
+    assert.equal(h.session.eol, 'Mixed');
+    // One line changed, one added: both get CRLF, the more common ending.
+    h.type('a\nb\nC\nnew\nd\ne\n');
+    await h.session.save();
+    assert.equal(h.disk, 'a\r\nb\nC\r\nnew\r\nd\r\ne\n');
+    // The next save starts from what this one wrote.
+    h.type('b\nC\nnew\nd\ne\n');
+    await h.session.save();
+    assert.equal(h.disk, 'b\nC\r\nnew\r\nd\r\ne\n');
+});
+
+test('a byte order mark is kept on disk and out of the buffer', async () => {
+    const h = await loaded({ kind: 'json', disk: '\uFEFF{"a":1}' });
+    assert.equal(h.text, '{\n  "a": 1\n}');
+    h.type('{"a":2}');
+    await h.session.save();
+    assert.equal(h.disk, '\uFEFF{\n  "a": 2\n}');
+    // The watcher reporting that write is not a change.
+    await h.session.externalChange();
+    assert.deepEqual(h.replacements, ['format']);
+});
+
 test('a JSON document is formatted on load and on save', async () => {
     const h = await loaded({ kind: 'json', disk: '{"a":1}' });
     assert.equal(h.text, '{\n  "a": 1\n}');
@@ -382,4 +409,47 @@ test('edits typed while JSON is being formatted are not overwritten', async () =
     assert.equal(await saving, 'persisted');
     assert.equal(h.disk, '{\n  "a": 1,\n  "b": 2\n}');
     assert.equal(h.text, h.disk);
+});
+
+test('a read that a save overtook is not taken for a change', async () => {
+    const h = await loaded({ disk: 'a' });
+    h.hold.read = true;
+    const change = h.session.externalChange(); // reads 'a', answer still on its way
+    h.type('ab');
+    await h.session.save();
+    h.hold.read = false;
+    await h.release();
+    await change;
+    assert.equal(h.text, 'ab');
+    assert.deepEqual(h.replacements, []);
+    assert.equal(h.statuses.includes('File changed on disk'), false);
+});
+
+test('of two changes in a row the later one is shown', async () => {
+    const h = await loaded({ disk: 'a' });
+    h.hold.read = true;
+    h.disk = 'b';
+    const first = h.session.externalChange();
+    h.disk = 'c';
+    const second = h.session.externalChange();
+    h.held.reverse(); // the later read comes back first
+    await h.release();
+    await h.release();
+    await Promise.all([first, second]);
+    assert.equal(h.text, 'c');
+    assert.deepEqual(h.replacements, ['reload']);
+});
+
+test('typing while a changed JSON file is being formatted is kept', async () => {
+    const h = await loaded({ kind: 'json', disk: '{}' });
+    h.hold.format = true;
+    h.disk = '{"a":1}';
+    const change = h.session.externalChange();
+    await settle();
+    h.type('{"mine":1}');
+    h.hold.format = false;
+    await h.release();
+    await change;
+    assert.equal(h.text, '{"mine":1}');
+    assert.equal(h.statuses.at(-1), 'File changed on disk');
 });

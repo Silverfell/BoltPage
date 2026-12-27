@@ -1,6 +1,6 @@
 use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, Mutex};
@@ -70,13 +70,49 @@ pub(crate) fn unsubscribe_window_from_all(inner: &mut FileWatcherInner, window_l
     prune_orphaned_watchers(inner);
 }
 
+/// Call `on_change` whenever the document at `path` changes. `real_path` is
+/// the file it leads to: for a document opened through a symlink, edits happen
+/// in that file's folder and re-pointing the link in the other.
+fn watch_file(
+    path: PathBuf,
+    real_path: PathBuf,
+    on_change: impl Fn() + Send + 'static,
+) -> Result<RecommendedWatcher, String> {
+    let mut folders = vec![path.parent().unwrap_or(&path).to_path_buf()];
+    let real_folder = real_path.parent().unwrap_or(&real_path);
+    if !io::paths_match(&folders[0], real_folder) {
+        folders.push(real_folder.to_path_buf());
+    }
+    let mut watcher = RecommendedWatcher::new(
+        move |res: Result<notify::Event, notify::Error>| {
+            if let Ok(event) = res {
+                if is_refresh_relevant_event(&event.kind)
+                    && (io::event_targets_file(&event.paths, &path)
+                        || io::event_targets_file(&event.paths, &real_path))
+                {
+                    on_change();
+                }
+            }
+        },
+        Config::default(),
+    )
+    .map_err(|e| format!("Failed to create watcher: {e}"))?;
+    for folder in &folders {
+        watcher
+            .watch(folder, RecursiveMode::NonRecursive)
+            .map_err(|e| format!("Failed to watch file: {e}"))?;
+    }
+    Ok(watcher)
+}
+
 #[tauri::command]
 pub(crate) async fn start_file_watcher(
     app: AppHandle,
     file_path: String,
     window_label: String,
 ) -> Result<(), String> {
-    app.state::<crate::AppState>()
+    let real_path = app
+        .state::<crate::AppState>()
         .grants
         .authorize(&file_path)?;
     let watchers = app.state::<FileWatchers>();
@@ -97,30 +133,10 @@ pub(crate) async fn start_file_watcher(
     // Create watcher while holding lock to prevent duplicate creation.
     // Watcher creation is fast (OS notification setup only).
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let target_path = PathBuf::from(&file_path);
-    let watch_path = target_path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| target_path.clone());
-
     let tx_for_watcher = tx.clone();
-    let mut watcher = RecommendedWatcher::new(
-        move |res: Result<notify::Event, notify::Error>| {
-            if let Ok(event) = res {
-                if is_refresh_relevant_event(&event.kind)
-                    && io::event_targets_file(&event.paths, &target_path)
-                {
-                    let _ = tx_for_watcher.send(());
-                }
-            }
-        },
-        Config::default(),
-    )
-    .map_err(|e| format!("Failed to create watcher: {e}"))?;
-
-    watcher
-        .watch(&watch_path, RecursiveMode::NonRecursive)
-        .map_err(|e| format!("Failed to watch file: {e}"))?;
+    let watcher = watch_file(PathBuf::from(&file_path), real_path, move || {
+        let _ = tx_for_watcher.send(());
+    })?;
 
     // Spawn a debounced notifier for this file path
     let app_clone = app.clone();
@@ -138,16 +154,9 @@ pub(crate) async fn start_file_watcher(
                 sleep(Duration::from_millis(250)).await;
                 // Invalidate any cached HTML for this file
                 io::invalidate_cache_for_path(&app2, &file2).await;
-                if let Some(state) = app2.try_state::<FileWatchers>() {
-                    let guard = state.inner.lock().await;
-                    if let Some(labels) = guard.subs.get(&file2) {
-                        for label in labels.iter() {
-                            if let Some(win) = app2.get_webview_window(label) {
-                                let _ = win.emit(EVENT_FILE_CHANGED, ());
-                            }
-                        }
-                    }
-                }
+                // Every window hears every event, whichever window it is
+                // aimed at, so the path tells them whose file changed.
+                let _ = app2.emit(EVENT_FILE_CHANGED, &file2);
             }));
         }
     });
@@ -166,4 +175,82 @@ pub(crate) async fn stop_file_watcher(app: AppHandle, window_label: String) -> R
     let mut inner = watchers.inner.lock().await;
     unsubscribe_window_from_all(&mut inner, &window_label);
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::sync::mpsc::{channel, Receiver};
+    use std::time::Duration;
+
+    /// A folder with a document in `real/` and a link to it in `links/`,
+    /// watched through the link.
+    fn watched_link() -> (PathBuf, RecommendedWatcher, Receiver<()>) {
+        let root = std::env::temp_dir().join(format!("boltpage-watch-{}", uuid::Uuid::new_v4()));
+        for dir in ["real", "links"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let real = root.join("real/doc.md");
+        fs::write(&real, "one").unwrap();
+        let link = root.join("links/doc.md");
+        symlink(&real, &link).unwrap();
+
+        let (tx, changes) = channel();
+        let real = fs::canonicalize(&real).unwrap();
+        let watcher = watch_file(link, real, move || {
+            let _ = tx.send(());
+        })
+        .unwrap();
+        settle(&changes);
+        (root, watcher, changes)
+    }
+
+    /// Wait until no more events arrive from what was done so far.
+    fn settle(changes: &Receiver<()>) {
+        while changes.recv_timeout(Duration::from_millis(700)).is_ok() {}
+    }
+
+    fn noticed(changes: &Receiver<()>) -> bool {
+        changes.recv_timeout(Duration::from_secs(5)).is_ok()
+    }
+
+    #[test]
+    fn a_linked_document_is_watched_where_it_really_is() {
+        let (root, _watcher, changes) = watched_link();
+        let real = root.join("real/doc.md");
+
+        fs::write(&real, "two").unwrap();
+        assert!(noticed(&changes), "edited in place");
+        settle(&changes);
+
+        // How most editors save: a new file moved over the old one.
+        fs::write(root.join("real/doc.tmp"), "three").unwrap();
+        fs::rename(root.join("real/doc.tmp"), &real).unwrap();
+        assert!(noticed(&changes), "replaced");
+        settle(&changes);
+
+        fs::write(root.join("real/other.md"), "x").unwrap();
+        assert!(
+            changes.recv_timeout(Duration::from_millis(1500)).is_err(),
+            "a neighbour is not the document"
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_link_pointed_at_another_file_is_a_change() {
+        let (root, _watcher, changes) = watched_link();
+        fs::write(root.join("real/next.md"), "next").unwrap();
+        let link = root.join("links/doc.md");
+        settle(&changes);
+
+        symlink(root.join("real/next.md"), root.join("links/new")).unwrap();
+        fs::rename(root.join("links/new"), &link).unwrap();
+        assert!(noticed(&changes));
+
+        fs::remove_dir_all(root).unwrap();
+    }
 }
