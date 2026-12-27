@@ -1,4 +1,7 @@
+use std::path::Path;
 use std::sync::Mutex;
+
+use crate::io::paths_match;
 
 /// What a registry transition changed: the file the window now shows, and the
 /// files no viewer window shows any more.
@@ -55,7 +58,8 @@ impl Registry {
     /// viewer already showing it; nothing changes then.
     pub(crate) fn open_viewer(&self, label: &str, path: &str) -> Result<Change, String> {
         let mut inner = self.inner.lock().unwrap();
-        if let Some(existing) = inner.viewers.iter().find(|v| v.path == path) {
+        let same = |v: &&Viewer| paths_match(Path::new(&v.path), Path::new(path));
+        if let Some(existing) = inner.viewers.iter().find(same) {
             return Err(existing.label.clone());
         }
         inner.viewers.push(Viewer {
@@ -91,7 +95,8 @@ impl Registry {
     /// `preview`. Err carries the label of the editor already open on it.
     pub(crate) fn open_editor(&self, label: &str, path: &str, preview: &str) -> Result<(), String> {
         let mut inner = self.inner.lock().unwrap();
-        if let Some(existing) = inner.editors.iter().find(|e| e.path == path) {
+        let same = |e: &&Editor| paths_match(Path::new(&e.path), Path::new(path));
+        if let Some(existing) = inner.editors.iter().find(same) {
             return Err(existing.label.clone());
         }
         inner.editors.push(Editor {
@@ -177,6 +182,26 @@ mod tests {
         // A second open of the same file is answered with the first window.
         assert_eq!(reg.open_viewer("v2", "/a.md"), Err("v1".to_string()));
         assert_eq!(reg.file_of("v2"), None);
+    }
+
+    /// Two editors on one file would overwrite each other's saves.
+    #[cfg(unix)]
+    #[test]
+    fn one_file_under_two_paths_opens_once() {
+        let dir = std::env::temp_dir().join(new_label("boltpage-registry-"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, link) = (dir.join("a.md"), dir.join("link.md"));
+        std::fs::write(&file, "x").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let (file, link) = (file.to_str().unwrap(), link.to_str().unwrap());
+
+        let reg = Registry::default();
+        reg.open_viewer("v1", file).unwrap();
+        assert_eq!(reg.open_viewer("v2", link), Err("v1".to_string()));
+        reg.open_editor("e1", link, "v1").unwrap();
+        assert_eq!(reg.open_editor("e2", file, "v1"), Err("e1".to_string()));
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

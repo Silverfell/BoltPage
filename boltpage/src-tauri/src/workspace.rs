@@ -1,26 +1,69 @@
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
+use crate::constants::EVENT_WORKSPACE_CHANGED;
 use crate::prefs;
 use crate::AppState;
 
 /// Extensions surfaced in the workspace tree and quick switcher; matches the
 /// render allowlist plus pdf (viewable). Also the allowlist for in-document
 /// relative link targets (io::resolve_doc_link).
-pub(crate) const WORKSPACE_EXTENSIONS: &[&str] =
-    &["md", "markdown", "json", "yaml", "yml", "txt", "pdf"];
+pub(crate) const WORKSPACE_EXTENSIONS: &[&str] = &[
+    "md", "markdown", "mdown", "mkd", "mkdn", "json", "yaml", "yml", "txt", "pdf",
+];
 
 /// Quick-switcher index caps; truncation is reported, never silent.
 const MAX_WORKSPACE_FILES: usize = 2000;
 const MAX_WORKSPACE_DEPTH: usize = 8;
+
+/// Folders of installed packages and build output. The switcher and search
+/// pass over them: they hold thousands of files nobody wrote here, enough to
+/// use up the caps. The tree still shows them.
+const GENERATED_DIRS: &[&str] = &[
+    "node_modules",
+    "bower_components",
+    "Pods",
+    "DerivedData",
+    "__pycache__",
+];
+/// Files that mark any other folder as such: Cargo's target and other caches
+/// (bford.info/cachedir), and Python virtual environments.
+const GENERATED_DIR_MARKERS: &[&str] = &["CACHEDIR.TAG", "pyvenv.cfg"];
+
+fn is_generated_dir(dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| GENERATED_DIRS.contains(&name))
+        || GENERATED_DIR_MARKERS
+            .iter()
+            .any(|marker| dir.join(marker).is_file())
+}
 
 /// Full-text search caps; truncation is reported, never silent.
 const MAX_SEARCH_RESULTS: usize = 500;
 const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const SEARCH_PREVIEW_CHARS: usize = 200;
 const MIN_SEARCH_QUERY_CHARS: usize = 2;
+
+/// The part of a matching line to show: its start, or for a match further
+/// along a stretch that contains it.
+fn search_preview(line: &str, needle: &str) -> String {
+    const LEAD_CHARS: usize = 40;
+
+    let line = line.trim();
+    let at = line
+        .to_lowercase()
+        .find(needle)
+        .map_or(0, |i| line.to_lowercase()[..i].chars().count());
+    let skip = if at + needle.chars().count() <= SEARCH_PREVIEW_CHARS {
+        0
+    } else {
+        at.saturating_sub(LEAD_CHARS)
+    };
+    line.chars().skip(skip).take(SEARCH_PREVIEW_CHARS).collect()
+}
 
 fn is_supported_file(path: &Path) -> bool {
     path.extension()
@@ -111,7 +154,8 @@ impl WorkspaceIndex {
         Ok(out)
     }
 
-    /// Recursive file list, names relative to the root (depth/count capped).
+    /// Recursive file list, names relative to the root (depth/count capped,
+    /// generated folders left out).
     fn files(&self) -> WorkspaceFiles {
         let mut files = Vec::new();
         let mut truncated = false;
@@ -162,7 +206,7 @@ impl WorkspaceIndex {
                         path: f.path.clone(),
                         name: f.name.clone(),
                         line: (i + 1) as u32,
-                        preview: line.trim().chars().take(SEARCH_PREVIEW_CHARS).collect(),
+                        preview: search_preview(line, &needle),
                     });
                 }
             }
@@ -185,7 +229,9 @@ impl WorkspaceIndex {
             }
             let path = PathBuf::from(&entry.path);
             if entry.is_dir {
-                self.walk(&path, depth + 1, out, truncated);
+                if !is_generated_dir(&path) {
+                    self.walk(&path, depth + 1, out, truncated);
+                }
             } else {
                 // Join components with '/' explicitly so switcher labels are
                 // identical across platforms (Windows would otherwise emit '\').
@@ -225,13 +271,17 @@ pub(crate) async fn open_folder_dialog(app: AppHandle) -> Result<Option<String>,
         return Ok(None);
     };
     let folder_str = folder.to_string();
-    app.state::<AppState>().grants.grant_dir(&folder_str)?;
+    let previous = prefs::read_string_pref(&app, "workspace_folder");
+    app.state::<AppState>()
+        .grants
+        .replace_dir(previous.as_deref(), &folder_str)?;
     prefs::save_preference_key_inner(
         &app,
         "workspace_folder",
         serde_json::Value::String(folder_str.clone()),
     )
     .await?;
+    announce_folder(&app, Some(&folder_str));
     Ok(Some(folder_str))
 }
 
@@ -258,7 +308,16 @@ pub(crate) async fn clear_workspace_folder(app: AppHandle) -> Result<(), String>
     if let Some(folder) = prefs::read_string_pref(&app, "workspace_folder") {
         app.state::<AppState>().grants.revoke_dir(&folder);
     }
-    prefs::save_preference_key_inner(&app, "workspace_folder", serde_json::Value::Null).await
+    prefs::save_preference_key_inner(&app, "workspace_folder", serde_json::Value::Null).await?;
+    announce_folder(&app, None);
+    Ok(())
+}
+
+/// All windows share one workspace folder: tell them it is now `folder`.
+fn announce_folder(app: &AppHandle, folder: Option<&str>) {
+    if let Err(e) = app.emit(EVENT_WORKSPACE_CHANGED, folder) {
+        eprintln!("Failed to announce the workspace folder: {e}");
+    }
 }
 
 /// Opens the index on the persisted workspace folder and asks it one
@@ -326,6 +385,15 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn search_preview_contains_the_match() {
+        assert_eq!(search_preview("  a needle b  ", "needle"), "a needle b");
+        let long = format!("{}Needle{}", "é".repeat(500), "z".repeat(500));
+        let preview = search_preview(&long, "needle");
+        assert_eq!(preview.chars().count(), SEARCH_PREVIEW_CHARS);
+        assert!(preview.starts_with(&format!("{}Needle", "é".repeat(40))));
+    }
+
     fn names(entries: &[DirEntryInfo]) -> Vec<&str> {
         entries.iter().map(|e| e.name.as_str()).collect()
     }
@@ -357,6 +425,28 @@ mod tests {
         let listed = WorkspaceIndex::open(&root).unwrap().files();
         assert_eq!(names(&listed.files), vec!["sub/nested.md", "top.md"]);
         assert!(!listed.truncated);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn files_and_search_pass_over_generated_folders() {
+        let root = unique_temp_dir();
+        for dir in ["node_modules/pkg", "target/debug", "env/lib", "build"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join("a.md"), "needle").unwrap();
+        }
+        fs::write(root.join("target/CACHEDIR.TAG"), "").unwrap();
+        fs::write(root.join("env/pyvenv.cfg"), "").unwrap();
+
+        let index = WorkspaceIndex::open(&root).unwrap();
+        // `build` carries no mark, so it may well be documents.
+        assert_eq!(names(&index.files().files), vec!["build/a.md"]);
+        assert_eq!(index.search("needle").hits.len(), 1);
+        assert_eq!(
+            names(&index.level(&root).unwrap()),
+            vec!["build", "env", "node_modules", "target"]
+        );
 
         fs::remove_dir_all(root).unwrap();
     }

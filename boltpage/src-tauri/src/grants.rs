@@ -93,7 +93,9 @@ impl Grants {
         let joined = doc_dir_url
             .join(href)
             .map_err(|_| "Malformed link".to_string())?;
-        if joined.scheme() != "file" {
+        // `//host/share/x` keeps the file scheme but names another machine;
+        // only resolving it would already contact that machine on Windows.
+        if joined.scheme() != "file" || joined.host() != doc_dir_url.host() {
             return Err("Only local file links can be opened".to_string());
         }
         let target = joined
@@ -136,15 +138,22 @@ impl Grants {
     /// Grant a user-picked folder: any canonicalizable path under it passes
     /// authorize.
     pub(crate) fn grant_dir(&self, dir: &str) -> Result<(), String> {
+        self.replace_dir(None, dir)
+    }
+
+    /// Grant `new` in place of `old`, the folder it takes over from.
+    pub(crate) fn replace_dir(&self, old: Option<&str>, new: &str) -> Result<(), String> {
         let canonical =
-            fs::canonicalize(dir).map_err(|e| format!("Failed to resolve folder: {e}"))?;
+            fs::canonicalize(new).map_err(|e| format!("Failed to resolve folder: {e}"))?;
         if !canonical.is_dir() {
             return Err("Not a directory".to_string());
         }
-        self.dirs
-            .write()
-            .expect("grants dirs lock poisoned")
-            .insert(canonical);
+        let old = old.and_then(|dir| fs::canonicalize(dir).ok());
+        let mut dirs = self.dirs.write().expect("grants dirs lock poisoned");
+        if let Some(old) = old {
+            dirs.remove(&old);
+        }
+        dirs.insert(canonical);
         Ok(())
     }
 
@@ -176,6 +185,38 @@ mod tests {
 
     fn s(path: &Path) -> String {
         path.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn a_new_folder_replaces_the_old_grant() {
+        let old = unique_temp_dir();
+        let new = unique_temp_dir();
+        for dir in [&old, &new] {
+            fs::write(dir.join("doc.md"), "x").unwrap();
+        }
+        let grants = Grants::default();
+        grants.grant_dir(&s(&old)).unwrap();
+
+        // A pick that cannot be used leaves the old folder in place.
+        assert!(grants
+            .replace_dir(Some(&s(&old)), &s(&new.join("doc.md")))
+            .is_err());
+        assert!(grants.authorize(&s(&old.join("doc.md"))).is_ok());
+
+        // A file opened from the old folder stays usable on its own grant.
+        fs::write(old.join("open.md"), "x").unwrap();
+        grants.grant_path(&s(&old.join("open.md")));
+        grants.replace_dir(Some(&s(&old)), &s(&new)).unwrap();
+        assert!(grants.authorize(&s(&old.join("doc.md"))).is_err());
+        assert!(grants.authorize(&s(&old.join("open.md"))).is_ok());
+        assert!(grants.authorize(&s(&new.join("doc.md"))).is_ok());
+
+        // Picking the same folder again keeps it.
+        grants.replace_dir(Some(&s(&new)), &s(&new)).unwrap();
+        assert!(grants.authorize(&s(&new.join("doc.md"))).is_ok());
+
+        fs::remove_dir_all(old).unwrap();
+        fs::remove_dir_all(new).unwrap();
     }
 
     #[test]

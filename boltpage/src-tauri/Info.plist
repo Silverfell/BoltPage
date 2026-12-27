@@ -14,10 +14,6 @@
     <key>CFBundleDisplayName</key>
     <string>BoltPage</string>
 	
-	<!-- Bundle Get Info String -->
-    <key>CFBundleGetInfoString</key>
-    <string>BoltPage 1.4.0, Copyright © 2024 BoltPage Contributors</string>
-	
 		<!-- Document Types Configuration (macOS authoritative; Tauri won't merge when a custom plist exists) -->
 		<key>CFBundleDocumentTypes</key>
 		<array>
@@ -42,7 +38,6 @@
 				<key>LSItemContentTypes</key>
 				<array>
 					<string>net.daringfireball.markdown</string>
-					<string>public.plain-text</string>
 				</array>
 			</dict>
 			<!-- Text Files (fallback) -->
@@ -81,7 +76,6 @@
 				<key>LSItemContentTypes</key>
 				<array>
 					<string>public.json</string>
-					<string>public.plain-text</string>
 				</array>
 			</dict>
 			<!-- YAML Files -->
@@ -98,11 +92,10 @@
 				<key>CFBundleTypeRole</key>
 				<string>Editor</string>
 				<key>LSHandlerRank</key>
-				<string>Owner</string>
+				<string>Alternate</string>
 				<key>LSItemContentTypes</key>
 				<array>
 					<string>public.yaml</string>
-					<string>public.plain-text</string>
 				</array>
 			</dict>
 			<!-- PDF Files -->
@@ -120,9 +113,9 @@
 				<key>CFBundleTypeName</key>
 				<string>PDF Document</string>
 				<key>CFBundleTypeRole</key>
-				<string>Editor</string>
+				<string>Viewer</string>
 				<key>LSHandlerRank</key>
-				<string>Owner</string>
+				<string>Alternate</string>
 				<key>LSItemContentTypes</key>
 				<array>
 					<string>com.adobe.pdf</string>
@@ -237,40 +230,6 @@
             <string>text/x-boltpage-markdown</string>
 				</array>
 			</dict>
-		</dict>
-	</array>
-	
-	<!-- URL Schemes (for future integration) -->
-	<key>CFBundleURLTypes</key>
-	<array>
-		<dict>
-            <key>CFBundleURLName</key>
-            <string>com.boltpage.boltpage</string>
-			<key>CFBundleURLSchemes</key>
-			<array>
-                <string>boltpage</string>
-			</array>
-		</dict>
-	</array>
-	
-	<!-- Services Integration -->
-	<key>NSServices</key>
-	<array>
-		<dict>
-			<key>NSMenuItem</key>
-			<dict>
-				<key>default</key>
-                <string>Open in BoltPage</string>
-			</dict>
-			<key>NSMessage</key>
-            <string>openWithBoltPage</string>
-			<key>NSPortName</key>
-            <string>BoltPage</string>
-			<key>NSSendTypes</key>
-			<array>
-				<string>public.plain-text</string>
-				<string>net.daringfireball.markdown</string>
-			</array>
 		</dict>
 	</array>
 	

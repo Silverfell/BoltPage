@@ -6,6 +6,7 @@ pub const EVENT_FONT_FAMILY_CHANGED: &str = "font-family-changed";
 pub const EVENT_TOOLBAR_DENSITY_CHANGED: &str = "toolbar-density-changed";
 pub const EVENT_EDITOR_WINDOW_CLOSED: &str = "editor-window-closed";
 pub const EVENT_EDITOR_BUFFER_CHANGED: &str = "editor-buffer-changed";
+pub const EVENT_WORKSPACE_CHANGED: &str = "workspace-changed";
 pub const EVENT_SCROLL_SYNC: &str = "scroll-sync";
 pub const EVENT_MENU_OPEN: &str = "menu-open";
 pub const EVENT_MENU_OPEN_FOLDER: &str = "menu-open-folder";
@@ -21,8 +22,9 @@ pub const EVENT_MENU_FORMAT_ITALIC: &str = "menu-format-italic";
 pub const EVENT_MENU_FORMAT_LINK: &str = "menu-format-link";
 pub const EVENT_MENU_FORMAT_STRIKE: &str = "menu-format-strike";
 pub const EVENT_MENU_COMMAND_PALETTE: &str = "menu-command-palette";
-#[allow(dead_code)]
 pub const EVENT_MENU_PRINT: &str = "menu-print";
+pub const EVENT_MENU_UNDO: &str = "menu-undo";
+pub const EVENT_MENU_REDO: &str = "menu-redo";
 
 // Menu IDs (used in rebuild_app_menu and on_menu_event)
 pub const MENU_NEW_FILE: &str = "new-file";
@@ -34,6 +36,8 @@ pub const MENU_EXPORT_PDF: &str = "export-pdf";
 pub const MENU_EXPORT_HTML: &str = "export-html";
 pub const MENU_CLOSE: &str = "close";
 pub const MENU_QUIT: &str = "quit";
+pub const MENU_UNDO: &str = "undo";
+pub const MENU_REDO: &str = "redo";
 pub const MENU_FIND: &str = "find";
 pub const MENU_FIND_NEXT: &str = "find-next";
 pub const MENU_FIND_PREV: &str = "find-prev";

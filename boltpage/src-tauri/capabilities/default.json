@@ -12,7 +12,6 @@
     "core:menu:default",
     "core:event:default",
     "opener:default",
-    "store:default",
     "dialog:default"
   ]
 }

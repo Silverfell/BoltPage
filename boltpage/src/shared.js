@@ -47,6 +47,9 @@ export function directoryFromPath(filePath) {
 const KIND_BY_EXTENSION = {
     md: KIND_MARKDOWN,
     markdown: KIND_MARKDOWN,
+    mdown: KIND_MARKDOWN,
+    mkd: KIND_MARKDOWN,
+    mkdn: KIND_MARKDOWN,
     json: KIND_JSON,
     yaml: KIND_YAML,
     yml: KIND_YAML,
@@ -140,6 +143,55 @@ export function collectFindMatches(text, regex) {
     return results;
 }
 
+/** Letters and digits only, so rendered text compares to its source. */
+function bareText(text) {
+    return text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+}
+
+function commonPrefixLength(a, b) {
+    let n = 0;
+    while (n < a.length && n < b.length && a[n] === b[n]) n++;
+    return n;
+}
+
+/** The source line around a search hit, in both directions from the match. */
+function hitContext(line, query) {
+    const at = Math.max(0, line.toLowerCase().indexOf(query.toLowerCase()));
+    return { before: bareText(line.slice(0, at)), after: bareText(line.slice(at + query.length)) };
+}
+
+/**
+ * Which match in the preview a workspace search hit stands for. A hit is a
+ * line of source and the preview shows rendered text, so the match whose
+ * surroundings read most like that line wins.
+ * - lines: the file's hits, as source lines in order; index: the one to find.
+ * - query: the text searched for.
+ * - contexts: [{ before, after }], the text around each match in document
+ *   order, with a line break wherever the source or the layout has one.
+ * Returns an index into contexts, or -1 when there are none.
+ */
+export function matchForSearchHit(lines, index, query, contexts) {
+    if (!contexts.length) return -1;
+    const reversed = (text) => [...text].reverse();
+    const hits = lines.map((line) => hitContext(line, query));
+    const hit = hits[index];
+    const fits = contexts.map(({ before, after }) => ({
+        shared: commonPrefixLength(reversed(hit.before), reversed(bareText(before)))
+            + commonPrefixLength([...hit.after], [...bareText(after)]),
+        // How much its own line holds: decides between a line that is the
+        // whole hit and one that merely contains it.
+        length: bareText(before.split('\n').at(-1)).length + bareText(after.split('\n')[0]).length,
+    }));
+    const shared = Math.max(...fits.map((fit) => fit.shared));
+    const closest = fits.filter((fit) => fit.shared === shared);
+    const length = Math.min(...closest.map((fit) => fit.length));
+    const candidates = fits.flatMap((fit, i) => (fit.shared === shared && fit.length === length ? [i] : []));
+    // Lines that read the same can only be told apart by their order.
+    const nth = hits.slice(0, index)
+        .filter((h) => h.before === hit.before && h.after === hit.after).length;
+    return candidates[Math.min(nth, candidates.length - 1)];
+}
+
 /**
  * Calculate the next find result index.
  * direction: 1 for next, -1 for previous
@@ -210,6 +262,22 @@ export function isUrlLike(s) {
 // Markdown format helpers (toggle-wrap, insert-link, paste-URL) moved into
 // editor.js as CodeMirror commands when the editor switched off <textarea>.
 
+// === Platform ===================================================
+
+export const IS_MAC = /mac/i.test(globalThis.navigator?.platform || '');
+
+/** Shortcuts are written "Ctrl+Shift+E" in labels; a Mac shows ⌘⇧E. */
+export function platformShortcuts(text, mac = IS_MAC) {
+    if (!mac) return text;
+    return text.replace(/Ctrl\+(Shift\+)?(?=[A-Z]\b)/g, (_, shift) => (shift ? '⌘⇧' : '⌘'));
+}
+
+/** Apply platformShortcuts to the tooltips and key caps written in the page. */
+export function localizeShortcutLabels(root) {
+    for (const el of root.querySelectorAll('[title*="Ctrl+"]')) el.title = platformShortcuts(el.title);
+    for (const el of root.querySelectorAll('kbd')) el.textContent = platformShortcuts(el.textContent);
+}
+
 // === Keyboard shortcut dispatcher (with chord support) ==========
 
 // Shared registry so chord dispatcher can resolve a prefix's single-key
@@ -220,9 +288,15 @@ function __comboKey(k, ctrl, shift, alt) {
     return `${k}:${ctrl ? 'c' : ''}${shift ? 's' : ''}${alt ? 'a' : ''}`;
 }
 
-function __matches(e, def) {
-    const ctrl = e.ctrlKey || e.metaKey;
-    return (def.ctrl || false) === ctrl
+/**
+ * Whether a keydown is the shortcut `def`. Its `ctrl` is Cmd on a Mac and Ctrl
+ * elsewhere; the other of the two never matches, which leaves the Mac's own
+ * Ctrl editing keys to the text field.
+ */
+export function matchesShortcut(e, def, mac = IS_MAC) {
+    const [mod, other] = mac ? [e.metaKey, e.ctrlKey] : [e.ctrlKey, e.metaKey];
+    return !other
+        && (def.ctrl || false) === mod
         && (def.shift || false) === e.shiftKey
         && (def.alt || false) === e.altKey
         && e.key.toLowerCase() === def.key;
@@ -232,7 +306,7 @@ function __matches(e, def) {
  * Set up table-driven keyboard shortcuts.
  * Each entry: { key, ctrl, shift, alt, action }
  * - key: lowercase key name
- * - ctrl: true if Ctrl/Cmd required (default false)
+ * - ctrl: true if Cmd (Mac) or Ctrl (elsewhere) is required (default false)
  * - shift: true if Shift required (default false)
  * - alt: true if Alt/Option required (default false)
  * - action: function to call (may be async)
@@ -253,7 +327,7 @@ export function setupKeyboardShortcuts(shortcuts) {
         // stopImmediatePropagation()).
         if (e.defaultPrevented) return;
         for (const s of shortcuts) {
-            if (__matches(e, s)) {
+            if (matchesShortcut(e, s)) {
                 e.preventDefault();
                 await s.action(e);
                 return;
@@ -307,7 +381,7 @@ export function setupChordShortcuts(prefixes) {
             // Look for a matching secondKeys entry
             for (const sk of pending.prefix.secondKeys) {
                 const def = { key: sk.key2, ctrl: sk.ctrl2, shift: sk.shift2, alt: sk.alt2 };
-                if (__matches(e, def)) {
+                if (matchesShortcut(e, def)) {
                     e.preventDefault();
                     e.stopImmediatePropagation();
                     clearTimeout(pending.timer);
@@ -328,7 +402,7 @@ export function setupChordShortcuts(prefixes) {
         }
         for (const p of prefixes) {
             const def = { key: p.key1, ctrl: p.ctrl1, shift: p.shift1, alt: p.alt1 };
-            if (__matches(e, def)) {
+            if (matchesShortcut(e, def)) {
                 e.preventDefault();
                 e.stopImmediatePropagation();
                 pending = { prefix: p, timer: setTimeout(fireTimeout, CHORD_TIMEOUT_MS) };

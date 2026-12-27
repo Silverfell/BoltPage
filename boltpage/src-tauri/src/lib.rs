@@ -28,12 +28,14 @@ mod io;
 mod launch_gate;
 mod menu;
 mod prefs;
+mod quit;
 mod registry;
 mod watchers;
 mod window;
 mod workspace;
 
-/// Set on RunEvent::ExitRequested. Window-close cleanup consults it so windows
+/// Set on RunEvent::ExitRequested (a macOS quit skips that event, but it also
+/// closes no windows). Window-close cleanup consults it so windows
 /// closed as a side effect of quitting keep their session entries (next launch
 /// restores them); only user-initiated closes remove entries.
 pub(crate) static QUITTING: std::sync::atomic::AtomicBool =
@@ -63,6 +65,9 @@ struct AppState {
 
     /// Decides which windows a launch may show.
     launch_gate: launch_gate::LaunchGate,
+
+    /// Holds a quit back until unsaved editors have closed.
+    quit: quit::QuitGate,
 }
 
 impl Default for AppState {
@@ -75,6 +80,7 @@ impl Default for AppState {
             ))),
             grants: grants::Grants::default(),
             launch_gate: launch_gate::LaunchGate::default(),
+            quit: quit::QuitGate::default(),
         }
     }
 }
@@ -110,6 +116,34 @@ fn is_cli_installed() -> Result<bool, String> {
     Ok(false)
 }
 
+/// First comment line of every `boltpage` command this app has installed.
+#[cfg(target_os = "macos")]
+const CLI_WRAPPER_MARK: &str = "# BoltPage CLI wrapper";
+
+/// The `boltpage` command. Files go to `open` as documents, which the running
+/// app receives; `--args` would only reach a newly started one.
+#[cfg(target_os = "macos")]
+const CLI_WRAPPER: &str = r#"#!/bin/bash
+# BoltPage CLI wrapper - opens files through macOS 'open', so the terminal stays free
+files=()
+for arg in "$@"; do
+    case "$arg" in
+        -*) continue ;;
+        file://*) files+=("$arg"); continue ;;
+    esac
+    # A name that does not exist yet becomes an empty file.
+    if [ ! -e "$arg" ]; then
+        mkdir -p "$(dirname "$arg")" && : > "$arg" || exit 1
+    fi
+    files+=("$(cd "$(dirname "$arg")" && pwd)/$(basename "$arg")")
+done
+if [ ${#files[@]} -eq 0 ]; then
+    open -a BoltPage
+else
+    open -a BoltPage "${files[@]}"
+fi
+"#;
+
 #[cfg(target_os = "macos")]
 #[tauri::command]
 async fn setup_cli_access() -> Result<String, String> {
@@ -117,29 +151,13 @@ async fn setup_cli_access() -> Result<String, String> {
 
     let script_path = "/usr/local/bin/boltpage";
 
-    if PathBuf::from(script_path).exists() {
+    // A wrapper from an older version is replaced; anything else found there
+    // (a Homebrew link, someone's own script) is left alone.
+    let installed = fs::read_to_string(script_path).unwrap_or_default();
+    let outdated = installed.contains(CLI_WRAPPER_MARK) && installed != CLI_WRAPPER;
+    if PathBuf::from(script_path).exists() && !outdated {
         return Ok("CLI access already configured".to_string());
     }
-
-    let script_content = r#"#!/bin/bash
-# BoltPage CLI wrapper - launches app via macOS 'open' command to prevent terminal lock
-if [ $# -eq 0 ]; then
-    open -a BoltPage
-else
-    # Convert all arguments to absolute paths if they exist as files
-    args=()
-    for arg in "$@"; do
-        if [ -e "$arg" ]; then
-            # File exists, convert to absolute path
-            args+=("$(cd "$(dirname "$arg")" && pwd)/$(basename "$arg")")
-        else
-            # Not a file, pass as-is
-            args+=("$arg")
-        fi
-    done
-    open -a BoltPage --args "${args[@]}"
-fi
-"#;
 
     // Write the wrapper to a temp file first: embedding the multiline,
     // double-quote-laden script directly in an AppleScript string literal is
@@ -147,7 +165,7 @@ fi
     // command below contains only single-quoted paths, which are safe inside
     // an AppleScript double-quoted string.
     let temp_path = std::env::temp_dir().join(format!("boltpage-cli-{}.sh", uuid::Uuid::new_v4()));
-    fs::write(&temp_path, script_content)
+    fs::write(&temp_path, CLI_WRAPPER)
         .map_err(|e| format!("Failed to write temp CLI script: {e}"))?;
     let temp_str = temp_path.to_string_lossy();
 
@@ -184,7 +202,8 @@ fi
 async fn setup_cli_access() -> Result<String, String> {
     use std::process::Command;
     use winreg::enums::*;
-    use winreg::RegKey;
+    use winreg::types::{FromRegValue, ToRegValue};
+    use winreg::{RegKey, RegValue};
 
     let exe_path =
         std::env::current_exe().map_err(|e| format!("Failed to get executable path: {e}"))?;
@@ -197,7 +216,16 @@ async fn setup_cli_access() -> Result<String, String> {
         .open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE)
         .map_err(|e| format!("Failed to open registry key: {e}"))?;
 
-    let current_path: String = env.get_value("Path").unwrap_or_else(|_| String::new());
+    // Read raw: the value is usually REG_EXPAND_SZ, and writing it back as
+    // plain text would stop its %VARIABLES% from expanding.
+    let (current_path, value_type) = match env.get_raw_value("Path") {
+        Ok(value) => (
+            String::from_reg_value(&value).map_err(|e| format!("Failed to read PATH: {e}"))?,
+            value.vtype,
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), REG_EXPAND_SZ),
+        Err(e) => return Err(format!("Failed to read PATH: {e}")),
+    };
 
     let exe_dir_str = exe_dir.to_string_lossy().to_string();
 
@@ -211,7 +239,11 @@ async fn setup_cli_access() -> Result<String, String> {
         format!("{current_path};{exe_dir_str}")
     };
 
-    env.set_value("Path", &new_path)
+    let new_value = RegValue {
+        vtype: value_type,
+        ..new_path.to_reg_value()
+    };
+    env.set_raw_value("Path", &new_value)
         .map_err(|e| format!("Failed to update PATH: {e}"))?;
 
     let _ = Command::new("cmd")
@@ -269,6 +301,72 @@ async fn resolve_startup_windows(app: tauri::AppHandle) {
     }
 }
 
+/// Open documents asked for from outside the app: a Launch Services open, or a
+/// second launch handing over its arguments.
+fn open_requested_documents(app: &tauri::AppHandle, paths: Vec<std::path::PathBuf>) {
+    // Record the document launch synchronously at event delivery: the
+    // show-time gate and the startup resolver read these. A store deferred to
+    // the spawned task races window creation (the original cold-start
+    // session-restore bug).
+    app.state::<AppState>().launch_gate.request_documents(
+        paths.iter().map(|path| path.to_string_lossy().to_string()),
+        false,
+    );
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut opened_any = false;
+        for path in paths {
+            let mut result = window::create_window_with_file(&app, Some(path.clone()), false).await;
+            if result.is_err() {
+                // REASON: single retry after a short delay — webview creation
+                // can fail transiently.
+                sleep(Duration::from_millis(150)).await;
+                result = window::create_window_with_file(&app, Some(path.clone()), false).await;
+            }
+            match result {
+                Ok(_) => opened_any = true,
+                Err(e) => eprintln!("Failed to open window for {path:?}: {e}"),
+            }
+        }
+        // A success reclaims the startup welcome window while it is still
+        // pristine (no file in the registry); a batch that failed entirely,
+        // with no success before it, clears the launch intent (see
+        // LaunchGate::opens_finished).
+        let state = app.state::<AppState>();
+        let reclaim = state
+            .launch_gate
+            .opens_finished(opened_any, |label| state.windows.file_of(label).is_some());
+        if let Some(w) = reclaim.and_then(|label| app.get_webview_window(&label)) {
+            let _ = w.destroy();
+        }
+        let _ = menu::rebuild_app_menu(&app);
+    });
+}
+
+/// A second launch (the Homebrew or PATH command, or the app started again)
+/// hands its arguments to this process and exits. It has already created the
+/// files that did not exist (see `run`).
+fn second_launch(app: &tauri::AppHandle, args: Vec<String>, cwd: String) {
+    // Bring the app forward; the windows opened below then appear in front.
+    if let Some(w) = app.webview_windows().into_values().next() {
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+    let paths: Vec<_> = args
+        .iter()
+        .skip(1)
+        .filter(|arg| !arg.starts_with('-'))
+        .map(|arg| io::resolve_file_path_in(arg, std::path::Path::new(&cwd)))
+        .collect();
+    if !paths.is_empty() {
+        // From the main thread: the plugin may call this on an async worker
+        // that then blocks until the next launch, and a task spawned there
+        // would wait with it.
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || open_requested_documents(&handle, paths));
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let args: Vec<String> = std::env::args().collect();
@@ -299,7 +397,14 @@ pub fn run() {
 
     let app_state = AppState::default();
 
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    // First of the plugins, so a second launch ends before it does anything
+    // else. Not in debug builds, which would hand over to an installed app.
+    if !cfg!(debug_assertions) {
+        builder = builder.plugin(tauri_plugin_single_instance::init(second_launch));
+    }
+
+    builder
         .manage(app_state)
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_store::Builder::new().build())
@@ -321,6 +426,7 @@ pub fn run() {
             io::open_custom_css,
             io::save_clipboard_image,
             io::create_new_markdown_file,
+            io::open_file_in_new_window,
             prefs::save_preference_key,
             prefs::get_preferences,
             prefs::mark_cli_setup_declined,
@@ -341,6 +447,8 @@ pub fn run() {
             workspace::list_dir,
             workspace::list_workspace_files,
             workspace::search_workspace,
+            quit::set_unsaved,
+            quit::confirm_discard,
             window::show_window,
             window::print_current_window,
             window::refresh_preview,
@@ -356,16 +464,22 @@ pub fn run() {
 
             menu::rebuild_app_menu(app.handle())?;
 
+            #[cfg(target_os = "macos")]
+            quit::hook_app_termination(app.handle().clone());
+
             app.on_menu_event(|app, event| {
                 use crate::constants::*;
 
                 // Table: menu IDs that simply emit an event to the focused window.
-                // Cut/Copy/Paste/Undo/Redo/Select All are PredefinedMenuItem and
-                // never reach this callback; the OS routes them to the responder.
+                // Cut/Copy/Paste/Select All (and Undo/Redo on macOS) are
+                // PredefinedMenuItem and never reach this callback; the OS
+                // routes them to the responder.
                 const EMIT_ACTIONS: &[(&str, &str)] = &[
                     (MENU_OPEN, EVENT_MENU_OPEN),
                     (MENU_OPEN_FOLDER, EVENT_MENU_OPEN_FOLDER),
                     (MENU_CLOSE, EVENT_MENU_CLOSE),
+                    (MENU_UNDO, EVENT_MENU_UNDO),
+                    (MENU_REDO, EVENT_MENU_REDO),
                     (MENU_FIND, EVENT_MENU_FIND),
                     (MENU_FIND_NEXT, EVENT_MENU_FIND_NEXT),
                     (MENU_FIND_PREV, EVENT_MENU_FIND_PREV),
@@ -439,7 +553,9 @@ pub fn run() {
                             window::print_focused_webview(app);
                         }
                         MENU_QUIT => {
-                            app.exit(0);
+                            if quit::ready_to_quit(app) {
+                                app.exit(0);
+                            }
                         }
                         MENU_SETUP_CLI => {
                             #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -585,6 +701,11 @@ pub fn run() {
                 let window_label = win.label().to_string();
                 let destroyed = matches!(event, tauri::WindowEvent::Destroyed);
 
+                // The last unsaved editor a quit was waiting for.
+                if destroyed && app.state::<AppState>().quit.window_gone(&window_label) {
+                    app.exit(0);
+                }
+
                 if window::is_editor_window_label(&window_label) {
                     // The editor can refuse a close request (a failed save
                     // keeps the window), so it leaves the registry only once
@@ -629,8 +750,9 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|_app, _event| {
-            // Covers Cmd+Q (PredefinedMenuItem::quit), the Windows File > Quit
-            // item (app.exit), and last-window-closed exits.
+            // Covers app.exit (the Windows Quit item, a quit that waited for
+            // editors) and last-window-closed exits. A macOS quit goes straight
+            // to RunEvent::Exit; its windows are never closed one by one.
             if matches!(_event, tauri::RunEvent::ExitRequested { .. }) {
                 QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
             }
@@ -641,62 +763,11 @@ pub fn run() {
             }
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Opened { urls } = _event {
-                // Record the document launch synchronously at event delivery:
-                // the show-time gate and the startup resolver read these. A
-                // store deferred to the spawned task races window creation
-                // (the original cold-start session-restore bug).
-                {
-                    let state = _app.state::<AppState>();
-                    let doc_paths: Vec<String> = urls
-                        .iter()
-                        .filter_map(|url| io::resolve_file_path(url.as_ref()))
-                        .map(|path| path.to_string_lossy().to_string())
-                        .collect();
-                    state.launch_gate.request_documents(doc_paths, false);
-                }
-                let app_clone = _app.clone();
-                let urls = urls.clone();
-                tauri::async_runtime::spawn(async move {
-                    let mut opened_any = false;
-                    for url in urls {
-                        if let Some(path) = io::resolve_file_path(url.as_ref()) {
-                            let mut result = window::create_window_with_file(
-                                &app_clone,
-                                Some(path.clone()),
-                                false,
-                            )
-                            .await;
-                            if result.is_err() {
-                                // REASON: single retry after a short delay —
-                                // webview creation can fail transiently.
-                                sleep(Duration::from_millis(150)).await;
-                                result = window::create_window_with_file(
-                                    &app_clone,
-                                    Some(path.clone()),
-                                    false,
-                                )
-                                .await;
-                            }
-                            match result {
-                                Ok(_) => opened_any = true,
-                                Err(e) => eprintln!("Failed to open window for {path:?}: {e}"),
-                            }
-                        }
-                    }
-                    // A success reclaims the startup welcome window while
-                    // it is still pristine (no file in the registry); a batch
-                    // that failed entirely, with no success before it, clears
-                    // the launch intent (see LaunchGate::opens_finished).
-                    let state = app_clone.state::<AppState>();
-                    let reclaim = state
-                        .launch_gate
-                        .opens_finished(opened_any, |label| state.windows.file_of(label).is_some());
-                    if let Some(w) = reclaim.and_then(|label| app_clone.get_webview_window(&label))
-                    {
-                        let _ = w.destroy();
-                    }
-                    let _ = menu::rebuild_app_menu(&app_clone);
-                });
+                let paths = urls
+                    .iter()
+                    .filter_map(|url| io::resolve_file_path(url.as_ref()))
+                    .collect();
+                open_requested_documents(_app, paths);
             }
         });
 }

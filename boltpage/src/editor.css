@@ -51,62 +51,65 @@
   -moz-osx-font-smoothing: grayscale;
 }
 
-[data-theme="dark"] {
-  color-scheme: dark;
-  --content-bg: #1c1c1e;
-  --titlebar-bg: rgba(40, 40, 42, 0.92);
-  --toolbar-bg: rgba(40, 40, 42, 0.96);
-  --sidebar-bg: rgba(34, 34, 36, 0.85);
-  --separator: rgba(255, 255, 255, 0.08);
-  --separator-strong: rgba(255, 255, 255, 0.14);
-  --text-primary: #f5f5f7;
-  --text-muted: #a1a1a6;
-  --text-tertiary: #6e6e73;
-  --accent: #0a84ff;
-  --accent-tint: rgba(10, 132, 255, 0.18);
-  --hover: rgba(255, 255, 255, 0.06);
-  --selected: rgba(10, 132, 255, 0.20);
-  --selection-bg: rgba(10, 132, 255, 0.40);
-  --caret: #0a84ff;
-  --kbd-bg: #2c2c2e;
-  --kbd-border: rgba(255, 255, 255, 0.14);
+/* On screen only: paper gets the light values above. */
+@media screen {
+  [data-theme="dark"] {
+    color-scheme: dark;
+    --content-bg: #1c1c1e;
+    --titlebar-bg: rgba(40, 40, 42, 0.92);
+    --toolbar-bg: rgba(40, 40, 42, 0.96);
+    --sidebar-bg: rgba(34, 34, 36, 0.85);
+    --separator: rgba(255, 255, 255, 0.08);
+    --separator-strong: rgba(255, 255, 255, 0.14);
+    --text-primary: #f5f5f7;
+    --text-muted: #a1a1a6;
+    --text-tertiary: #6e6e73;
+    --accent: #0a84ff;
+    --accent-tint: rgba(10, 132, 255, 0.18);
+    --hover: rgba(255, 255, 255, 0.06);
+    --selected: rgba(10, 132, 255, 0.20);
+    --selection-bg: rgba(10, 132, 255, 0.40);
+    --caret: #0a84ff;
+    --kbd-bg: #2c2c2e;
+    --kbd-border: rgba(255, 255, 255, 0.14);
 
-  --surface-app: #1c1c1e;
-  --accent-success: #5eda94;
-  --accent-success-soft: rgba(48, 209, 88, 0.16);
-  --accent-warning: #ffa84a;
-  --accent-warning-soft: rgba(255, 168, 74, 0.16);
-  --danger: #ff8e8e;
-  --overlay-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
-}
+    --surface-app: #1c1c1e;
+    --accent-success: #5eda94;
+    --accent-success-soft: rgba(48, 209, 88, 0.16);
+    --accent-warning: #ffa84a;
+    --accent-warning-soft: rgba(255, 168, 74, 0.16);
+    --danger: #ff8e8e;
+    --overlay-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+  }
 
-[data-theme="drac"] {
-  color-scheme: dark;
-  --content-bg: #1a2131;
-  --titlebar-bg: rgba(28, 36, 54, 0.92);
-  --toolbar-bg: rgba(28, 36, 54, 0.96);
-  --sidebar-bg: rgba(19, 27, 42, 0.88);
-  --separator: rgba(189, 147, 249, 0.10);
-  --separator-strong: rgba(189, 147, 249, 0.18);
-  --text-primary: #f8f8f2;
-  --text-muted: #b3b9c8;
-  --text-tertiary: #6272a4;
-  --accent: #bd93f9;
-  --accent-tint: rgba(189, 147, 249, 0.16);
-  --hover: rgba(189, 147, 249, 0.10);
-  --selected: rgba(189, 147, 249, 0.22);
-  --selection-bg: rgba(189, 147, 249, 0.42);
-  --caret: #bd93f9;
-  --kbd-bg: #28344a;
-  --kbd-border: rgba(189, 147, 249, 0.20);
+  [data-theme="drac"] {
+    color-scheme: dark;
+    --content-bg: #1a2131;
+    --titlebar-bg: rgba(28, 36, 54, 0.92);
+    --toolbar-bg: rgba(28, 36, 54, 0.96);
+    --sidebar-bg: rgba(19, 27, 42, 0.88);
+    --separator: rgba(189, 147, 249, 0.10);
+    --separator-strong: rgba(189, 147, 249, 0.18);
+    --text-primary: #f8f8f2;
+    --text-muted: #b3b9c8;
+    --text-tertiary: #6272a4;
+    --accent: #bd93f9;
+    --accent-tint: rgba(189, 147, 249, 0.16);
+    --hover: rgba(189, 147, 249, 0.10);
+    --selected: rgba(189, 147, 249, 0.22);
+    --selection-bg: rgba(189, 147, 249, 0.42);
+    --caret: #bd93f9;
+    --kbd-bg: #28344a;
+    --kbd-border: rgba(189, 147, 249, 0.20);
 
-  --surface-app: #1a2131;
-  --accent-success: #50fa7b;
-  --accent-success-soft: rgba(80, 250, 123, 0.16);
-  --accent-warning: #ffb86c;
-  --accent-warning-soft: rgba(255, 184, 108, 0.16);
-  --danger: #ff5555;
-  --overlay-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    --surface-app: #1a2131;
+    --accent-success: #50fa7b;
+    --accent-success-soft: rgba(80, 250, 123, 0.16);
+    --accent-warning: #ffb86c;
+    --accent-warning-soft: rgba(255, 184, 108, 0.16);
+    --danger: #ff5555;
+    --overlay-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  }
 }
 
 * {
@@ -725,5 +728,34 @@ html[data-toolbar-density="label"] .toolbar-btn:not(.icon-only) > svg { display:
 @media (max-width: 768px) {
   .editor-inspector {
     display: none;
+  }
+}
+
+/* The full text, for printing (see printDocument in editor.js) */
+#print-copy {
+  display: none;
+}
+
+@media print {
+  html,
+  body {
+    height: auto;
+    overflow: visible;
+    background: #fff;
+  }
+
+  .editor-shell,
+  .cmd-palette-backdrop {
+    display: none !important;
+  }
+
+  #print-copy {
+    display: block;
+    margin: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-family: var(--editor-font-family, "IBM Plex Mono", "SFMono-Regular", Consolas, monospace);
+    font-size: var(--editor-font-size);
+    line-height: 1.6;
   }
 }

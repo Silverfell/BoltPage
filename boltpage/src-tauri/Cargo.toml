@@ -1,6 +1,6 @@
 [package]
 name = "boltpage"
-version = "3.1.1"
+version = "3.2.0"
 description = "A Tauri App"
 authors = ["BoltPage Contributors"]
 edition = "2021"
@@ -26,8 +26,9 @@ tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
 tauri-plugin-store = "2"
 tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "=2.3.2"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 markrust-core = { path = "../markrust-core" }
 uuid = { version = "1", features = ["v4"] }
 notify = "6.1"
@@ -35,6 +36,10 @@ tokio = { version = "1", features = ["sync", "time"] }
 base64 = "0.22"
 url = "2.5"
 lru = "0.12"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+objc2 = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
