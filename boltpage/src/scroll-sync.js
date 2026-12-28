@@ -7,6 +7,7 @@
 //   scroller.addEventListener('scroll', sync.onScroll);
 //   sync.programmatic(() => { /* any scroll the window makes itself */ });
 //   const anchor = sync.top();  /* ...re-render... */  sync.scrollTo(anchor);
+//   sync.catchUp(position);     /* once, when the window can first scroll */
 //
 // adapter - the window's side of the contract:
 //   label              own window label
@@ -49,6 +50,8 @@ export function createScrollSync({ adapter, emit, listen, clock }) {
     // Last synced position, sent or received, to filter micro-scrolls
     let lastSyncedLine = null;
     let lastSyncedPercent = null;
+    // Last position received, applied or not (see catchUp)
+    let lastReceived = null;
 
     /** Run a scroll the window makes itself, so its scroll events are not broadcast. */
     function programmatic(scroll) {
@@ -73,6 +76,22 @@ export function createScrollSync({ adapter, emit, listen, clock }) {
         return programmatic(() => (typeof position.line === 'number'
             ? adapter.scrollToLine(position.line)
             : adapter.scrollToPercent(position.percent)));
+    }
+
+    /** Go to another window's position, recording it as synced if it was applied. */
+    function follow(position) {
+        if (!position || scrollTo(position) === false) return;
+        if (typeof position.line === 'number') lastSyncedLine = position.line;
+        else lastSyncedPercent = position.percent;
+    }
+
+    /**
+     * Start where the other windows are, once this one can scroll: at the
+     * position received while it was loading, else at `initial`, their top()
+     * when it was opened.
+     */
+    function catchUp(initial) {
+        follow(lastReceived || initial);
     }
 
     function send() {
@@ -109,13 +128,16 @@ export function createScrollSync({ adapter, emit, listen, clock }) {
         if (payload.source === adapter.label) return; // ignore self
         if (payload.file_path !== filePath) return;
         if (isLineKind(adapter.kind()) && typeof payload.line === 'number') {
-            if (scrollTo({ line: payload.line }) !== false) lastSyncedLine = payload.line;
+            lastReceived = { line: payload.line };
         } else if (typeof payload.percent === 'number') {
-            if (scrollTo({ percent: payload.percent }) !== false) lastSyncedPercent = payload.percent;
+            lastReceived = { percent: payload.percent };
+        } else {
+            return;
         }
+        follow(lastReceived);
     }
 
     const listening = listen(EVENT_SCROLL_SYNC, (event) => receive(event.payload || {}));
 
-    return { onScroll, programmatic, top, scrollTo, listening };
+    return { onScroll, programmatic, top, scrollTo, catchUp, listening };
 }

@@ -4,7 +4,9 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
-use tauri::{AppHandle, Emitter, Manager};
+#[cfg(not(target_os = "macos"))]
+use tauri::Manager;
+use tauri::{AppHandle, Emitter};
 
 /// Encode a file path into an Open Recent menu item id.
 fn recent_menu_id(path: &str) -> String {
@@ -195,8 +197,15 @@ pub(crate) fn rebuild_app_menu(app: &AppHandle) -> tauri::Result<()> {
                 .build(app)?,
         )
         .separator()
-        .item(&MenuItemBuilder::with_id(MENU_COMMAND_PALETTE, palette_label).build(app)?)
-        .build()?;
+        .item(&MenuItemBuilder::with_id(MENU_COMMAND_PALETTE, palette_label).build(app)?);
+    #[cfg(target_os = "macos")]
+    let edit_menu = edit_menu.item(
+        &SubmenuBuilder::new(app, "Speech")
+            .item(&PredefinedMenuItem::start_speaking(app, None)?)
+            .item(&PredefinedMenuItem::stop_speaking(app, None)?)
+            .build()?,
+    );
+    let edit_menu = edit_menu.build()?;
 
     // Format menu: text-editing shortcuts routed through the focused editor
     // window via emit events. Items are globally visible but JS listeners
@@ -224,17 +233,25 @@ pub(crate) fn rebuild_app_menu(app: &AppHandle) -> tauri::Result<()> {
         )
         .build()?;
 
-    // Window menu: Minimize (cross-platform) + dynamic list of open windows
-    let mut window_menu_builder = SubmenuBuilder::new(app, "Window")
-        .item(&PredefinedMenuItem::minimize(app, None)?)
-        .separator();
-
-    for (label, window) in app.webview_windows() {
-        let title = window.title().unwrap_or_else(|_| "Untitled".to_string());
-        let window_id = format!("{MENU_WINDOW_PREFIX}{label}");
-        window_menu_builder =
-            window_menu_builder.item(&MenuItemBuilder::with_id(&window_id, &title).build(app)?);
-    }
+    // Window menu. macOS lists the open windows itself (see the end of this
+    // function); elsewhere the list is built here.
+    let window_menu_builder =
+        SubmenuBuilder::new(app, "Window").item(&PredefinedMenuItem::minimize(app, None)?);
+    #[cfg(target_os = "macos")]
+    let window_menu_builder = window_menu_builder
+        .item(&PredefinedMenuItem::zoom(app, None)?)
+        .separator()
+        .item(&PredefinedMenuItem::bring_all_to_front(app, None)?);
+    #[cfg(not(target_os = "macos"))]
+    let window_menu_builder = {
+        let mut builder = window_menu_builder.separator();
+        for (label, window) in app.webview_windows() {
+            let title = window.title().unwrap_or_else(|_| "Untitled".to_string());
+            let window_id = format!("{MENU_WINDOW_PREFIX}{label}");
+            builder = builder.item(&MenuItemBuilder::with_id(&window_id, &title).build(app)?);
+        }
+        builder
+    };
     let window_menu = window_menu_builder.build()?;
 
     // Help menu (About duplicated into app menu on macOS; Windows keeps it here)
@@ -271,6 +288,9 @@ pub(crate) fn rebuild_app_menu(app: &AppHandle) -> tauri::Result<()> {
         .item(&help_menu)
         .build()?;
     app.set_menu(menu)?;
+    // Only a menu that is already in the menu bar can take this role.
+    #[cfg(target_os = "macos")]
+    window_menu.set_as_windows_menu_for_nsapp()?;
     Ok(())
 }
 

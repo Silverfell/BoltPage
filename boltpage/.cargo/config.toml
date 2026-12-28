@@ -1,0 +1,4 @@
+[registry]
+# Skip dependency versions published in the last 7 days: a hijacked release is
+# usually found and pulled within that time. Versions in Cargo.lock are kept.
+global-min-publish-age = "7 days"

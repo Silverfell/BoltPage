@@ -448,7 +448,7 @@ pub fn run() {
             workspace::list_workspace_files,
             workspace::search_workspace,
             quit::set_unsaved,
-            quit::confirm_discard,
+            quit::ask_failed_save,
             window::show_window,
             window::print_current_window,
             window::refresh_preview,
