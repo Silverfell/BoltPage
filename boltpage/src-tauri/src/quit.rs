@@ -7,6 +7,9 @@
 use std::collections::HashSet;
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
+use tauri_plugin_dialog::{
+    DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
+};
 
 use crate::AppState;
 
@@ -118,22 +121,37 @@ pub(crate) fn set_unsaved(app: AppHandle, window: tauri::Window, unsaved: bool) 
         .set_unsaved(window.label(), unsaved);
 }
 
-/// Ask whether to close an editor whose text could not be saved. True means
-/// discard it; anything else keeps the window and calls off a waiting quit.
+/// What to do with an editor whose text could not be saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum FailedSave {
+    Retry,
+    Discard,
+    Keep,
+}
+
+impl FailedSave {
+    const RETRY: &'static str = "Try Again";
+    const DISCARD: &'static str = "Discard Changes";
+    const KEEP: &'static str = "Keep Editing";
+
+    /// Only a click on Discard Changes may give the text up.
+    fn from_answer(answer: &MessageDialogResult) -> Self {
+        match answer {
+            MessageDialogResult::Custom(label) if label == Self::RETRY => Self::Retry,
+            MessageDialogResult::Custom(label) if label == Self::DISCARD => Self::Discard,
+            _ => Self::Keep,
+        }
+    }
+}
+
+/// Ask what to do with an editor that is closing and whose text could not be
+/// saved. Keeping it calls off a waiting quit.
 #[tauri::command]
-pub(crate) async fn confirm_discard(
+pub(crate) async fn ask_failed_save(
     app: AppHandle,
     window: tauri::WebviewWindow,
-) -> Result<bool, String> {
-    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-
-    const DISCARD: &str = "Discard Changes";
-    const KEEP: &str = "Keep Editing";
-    // The first button is what Return presses on macOS, and a dialog closed
-    // without an answer counts as the second one on Windows: Keep has to be
-    // first there and second here.
-    const KEEP_FIRST: bool = cfg!(target_os = "macos");
-
+) -> Result<FailedSave, String> {
     let state = app.state::<AppState>();
     let name = state
         .windows
@@ -143,11 +161,6 @@ pub(crate) async fn confirm_discard(
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "This document".to_string());
-    let (first, second) = if KEEP_FIRST {
-        (KEEP, DISCARD)
-    } else {
-        (DISCARD, KEEP)
-    };
     let _ = window.set_focus();
     let dialog = app
         .dialog()
@@ -156,19 +169,22 @@ pub(crate) async fn confirm_discard(
         ))
         .title("Close without saving?")
         .kind(MessageDialogKind::Warning)
-        .buttons(MessageDialogButtons::OkCancelCustom(
-            first.to_string(),
-            second.to_string(),
+        // Return presses the first button, and a dialog closed without an
+        // answer counts as the last one.
+        .buttons(MessageDialogButtons::YesNoCancelCustom(
+            FailedSave::RETRY.to_string(),
+            FailedSave::DISCARD.to_string(),
+            FailedSave::KEEP.to_string(),
         ))
         .parent(&window);
-    let chose_first = tauri::async_runtime::spawn_blocking(move || dialog.blocking_show())
+    let answer = tauri::async_runtime::spawn_blocking(move || dialog.blocking_show_with_result())
         .await
         .map_err(|e| format!("Join error: {e}"))?;
-    let discard = chose_first != KEEP_FIRST;
-    if !discard {
+    let choice = FailedSave::from_answer(&answer);
+    if choice == FailedSave::Keep {
         state.quit.cancel();
     }
-    Ok(discard)
+    Ok(choice)
 }
 
 #[cfg(test)]
@@ -205,5 +221,22 @@ mod tests {
         quit.request();
         quit.cancel();
         assert!(!quit.window_gone("e1"));
+    }
+
+    #[test]
+    fn only_discard_changes_gives_the_text_up() {
+        let answer =
+            |label: &str| FailedSave::from_answer(&MessageDialogResult::Custom(label.to_string()));
+        assert_eq!(answer("Try Again"), FailedSave::Retry);
+        assert_eq!(answer("Discard Changes"), FailedSave::Discard);
+        assert_eq!(answer("Keep Editing"), FailedSave::Keep);
+        for unlabelled in [
+            MessageDialogResult::Cancel,
+            MessageDialogResult::No,
+            MessageDialogResult::Yes,
+            MessageDialogResult::Ok,
+        ] {
+            assert_eq!(FailedSave::from_answer(&unlabelled), FailedSave::Keep);
+        }
     }
 }

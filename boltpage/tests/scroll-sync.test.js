@@ -234,3 +234,37 @@ test('top() and scrollTo() restore an anchor by kind, guarded and outside the mi
     assert.equal(md.sync.scrollTo(null), false);
     assert.equal(md.sync.scrollTo(anchor), false);
 });
+
+test('catchUp() goes to the opening position and counts it as synced', () => {
+    const md = fakeWindow({ label: 'editor' });
+    md.sync.catchUp({ line: null, percent: 0.4 });
+    assert.deepEqual(md.scrolls, [{ percent: 0.4 }]);
+    // Layout settling after the guard has lapsed does not move the other window.
+    md.clock.advance(GUARD_MS);
+    md.userScroll({ percent: 0.405 });
+    assert.deepEqual(md.emitted, []);
+    md.userScroll({ percent: 0.6 });
+    assert.deepEqual(md.emitted.map((p) => p.percent), [0.6]);
+
+    const json = fakeWindow({ label: 'editor', path: '/a.json', kind: KIND_JSON });
+    json.sync.catchUp({ line: 30, percent: null });
+    assert.deepEqual(json.scrolls, [{ line: 30 }]);
+    json.clock.advance(GUARD_MS);
+    json.userScroll({ line: 30 });
+    assert.deepEqual(json.emitted, []);
+
+    // Opened without a position.
+    const none = fakeWindow({ label: 'editor' });
+    none.sync.catchUp(null);
+    assert.deepEqual(none.scrolls, []);
+});
+
+test('catchUp() prefers a position received while the window could not scroll yet', () => {
+    const win = fakeWindow({ label: 'editor' });
+    win.scrollable = false;
+    win.deliver({ source: 'preview', file_path: '/doc.md', kind: KIND_MARKDOWN, line: null, percent: 0.3 });
+    win.deliver({ source: 'preview', file_path: '/other.md', kind: KIND_MARKDOWN, line: null, percent: 0.9 });
+    win.scrollable = true;
+    win.sync.catchUp({ line: null, percent: 0.6 });
+    assert.deepEqual(win.scrolls, [{ percent: 0.3 }]);
+});

@@ -211,6 +211,10 @@ pub(crate) fn convert_to_logical(window: &tauri::Window, width: u32, height: u32
 
 // --- Window creation ---
 
+/// WebView2's own shortcuts, on Windows only. Off: F5 would reload an editor and
+/// drop the text autosave has not written yet.
+const BROWSER_KEYS: bool = false;
+
 /// `startup_gated`: true only for windows the startup resolver creates (session
 /// restore, welcome). Their labels enter the launch gate so show_window can veto
 /// them if a document launch is observed by their show moment.
@@ -269,6 +273,7 @@ pub(crate) async fn create_window_with_file(
         .title(&title)
         .inner_size(width, height)
         .visible(false)
+        .browser_accelerator_keys(BROWSER_KEYS)
         .initialization_script(init_script)
         .build();
     if let Err(e) = built {
@@ -361,11 +366,21 @@ pub(crate) fn refresh_preview(app: AppHandle, window: String) -> Result<(), Stri
     Ok(())
 }
 
+/// Where a window is in its document: a line or a scroll fraction, by kind
+/// (`top()` in scroll-sync.js).
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct ScrollPosition {
+    line: Option<u32>,
+    percent: Option<f64>,
+}
+
+/// `position` is where the preview is, for the editor to open at.
 #[tauri::command]
 pub(crate) async fn open_editor_window(
     app: AppHandle,
     file_path: String,
     preview_window: String,
+    position: Option<ScrollPosition>,
 ) -> Result<(), String> {
     let state = app.state::<AppState>();
     state.grants.authorize(&file_path)?;
@@ -398,10 +413,12 @@ pub(crate) async fn open_editor_window(
         WebviewWindowBuilder::new(&app, &editor_label, WebviewUrl::App("editor.html".into()))
             .title(format!("BoltPage Editor - {file_name}"))
             .inner_size(editor_width, editor_height)
+            .browser_accelerator_keys(BROWSER_KEYS)
             .initialization_script(format!(
-                "window.__INITIAL_FILE_PATH__ = {}; window.__PREVIEW_WINDOW__ = {}; document.documentElement.setAttribute('data-theme', {});",
+                "window.__INITIAL_FILE_PATH__ = {}; window.__PREVIEW_WINDOW__ = {}; window.__INITIAL_POSITION__ = {}; document.documentElement.setAttribute('data-theme', {});",
                 serde_json::to_string(&file_path).unwrap(),
                 serde_json::to_string(&preview_window).unwrap(),
+                serde_json::to_string(&position).unwrap(),
                 serde_json::to_string(&prefs.theme).unwrap()
             ))
             .build();

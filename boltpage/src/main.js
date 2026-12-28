@@ -933,6 +933,9 @@ async function openFile(filePath) {
                     try { URL.revokeObjectURL(currentPdfUrl); } catch {}
                     currentPdfUrl = null;
                 }
+                // Three CSP rules allow blob: for this: object-src for the embed,
+                // connect-src for the macOS viewer, which fetches the file in parts,
+                // and frame-src for the Windows one, which opens it as a frame.
                 const url = URL.createObjectURL(blob);
                 currentPdfUrl = url;
                 html = `<embed class="pdf-embed" src="${url}" type="application/pdf" />`;
@@ -1196,7 +1199,8 @@ async function openEditor() {
     try {
         await invoke('open_editor_window', { 
             filePath: currentFilePath,
-            previewWindow: appWindow.label
+            previewWindow: appWindow.label,
+            position: scrollSync.top()
         });
     } catch (err) {
         console.error('Failed to open editor:', err);

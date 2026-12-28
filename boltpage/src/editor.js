@@ -736,6 +736,9 @@ async function initialize() {
     updateStatus(loadStatus);
     applyLineNumberVisibility();
     applyWordWrap();
+    // Open where the preview is. CodeMirror takes its first measurements in
+    // the frame it asked for above; until then the heights are not real.
+    requestAnimationFrame(() => scrollSync.catchUp(window.__INITIAL_POSITION__));
 }
 
 // Set up event listeners
@@ -802,7 +805,9 @@ document.addEventListener('DOMContentLoaded', async () => {
                 // Save failed (disk full, permission, file deleted): keep the
                 // window and the text unless the user gives them up.
                 const saved = (await saveEditor()) === 'persisted';
-                if (!saved && !(await invoke('confirm_discard'))) return;
+                const answer = saved ? null : await invoke('ask_failed_save');
+                if (answer === 'retry') continue;
+                if (!saved && answer !== 'discard') return;
                 await notifyPreviewEditorClosed();
                 if (!saved || !session || !session.dirty) break;
             }
