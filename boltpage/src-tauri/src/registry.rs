@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use crate::io::paths_match;
+use crate::paths::paths_match;
 
 /// What a registry transition changed: the file the window now shows, and the
 /// files no viewer window shows any more.
@@ -19,7 +19,6 @@ struct Viewer {
 struct Editor {
     label: String,
     path: String,
-    preview: String,
 }
 
 #[derive(Default)]
@@ -41,7 +40,7 @@ impl Inner {
 }
 
 /// The only answer to "which file does this window show", for viewer and
-/// editor windows. Pure in-memory state: the caller applies what a transition
+/// editor windows. Holds state only: the caller applies what a transition
 /// changed (see window::apply_transition).
 #[derive(Default)]
 pub(crate) struct Registry {
@@ -91,9 +90,9 @@ impl Registry {
         }
     }
 
-    /// Register a new editor window for `path`, paired with the viewer
-    /// `preview`. Err carries the label of the editor already open on it.
-    pub(crate) fn open_editor(&self, label: &str, path: &str, preview: &str) -> Result<(), String> {
+    /// Register a new editor window for `path`. Err carries the label of the
+    /// editor already open on it.
+    pub(crate) fn open_editor(&self, label: &str, path: &str) -> Result<(), String> {
         let mut inner = self.inner.lock().unwrap();
         let same = |e: &&Editor| paths_match(Path::new(&e.path), Path::new(path));
         if let Some(existing) = inner.editors.iter().find(same) {
@@ -102,7 +101,6 @@ impl Registry {
         inner.editors.push(Editor {
             label: label.to_string(),
             path: path.to_string(),
-            preview: preview.to_string(),
         });
         Ok(())
     }
@@ -124,6 +122,13 @@ impl Registry {
         }
     }
 
+    /// The viewer window showing `path`.
+    pub(crate) fn viewer_of(&self, path: &str) -> Option<String> {
+        let inner = self.inner.lock().unwrap();
+        let same = |v: &&Viewer| paths_match(Path::new(&v.path), Path::new(path));
+        inner.viewers.iter().find(same).map(|v| v.label.clone())
+    }
+
     /// The file the window `label` shows; None for a blank or unknown window.
     pub(crate) fn file_of(&self, label: &str) -> Option<String> {
         let inner = self.inner.lock().unwrap();
@@ -139,16 +144,6 @@ impl Registry {
                     .find(|e| e.label == label)
                     .map(|e| e.path.clone())
             })
-    }
-
-    /// The viewer window the editor `label` was opened from.
-    pub(crate) fn preview_of(&self, label: &str) -> Option<String> {
-        let inner = self.inner.lock().unwrap();
-        inner
-            .editors
-            .iter()
-            .find(|e| e.label == label)
-            .map(|e| e.preview.clone())
     }
 }
 
@@ -182,6 +177,8 @@ mod tests {
         // A second open of the same file is answered with the first window.
         assert_eq!(reg.open_viewer("v2", "/a.md"), Err("v1".to_string()));
         assert_eq!(reg.file_of("v2"), None);
+        assert_eq!(reg.viewer_of("/a.md"), Some("v1".to_string()));
+        assert_eq!(reg.viewer_of("/b.md"), None);
     }
 
     /// Two editors on one file would overwrite each other's saves.
@@ -198,8 +195,8 @@ mod tests {
         let reg = Registry::default();
         reg.open_viewer("v1", file).unwrap();
         assert_eq!(reg.open_viewer("v2", link), Err("v1".to_string()));
-        reg.open_editor("e1", link, "v1").unwrap();
-        assert_eq!(reg.open_editor("e2", file, "v1"), Err("e1".to_string()));
+        reg.open_editor("e1", link).unwrap();
+        assert_eq!(reg.open_editor("e2", file), Err("e1".to_string()));
 
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -226,8 +223,6 @@ mod tests {
         assert_eq!(reg.file_of("blank"), Some("/c.md".to_string()));
     }
 
-    /// The label used to be derived from the file, so re-opening a file whose
-    /// first window had moved on to another file collided on that label.
     #[test]
     fn file_can_reopen_after_its_window_switched_away() {
         let reg = Registry::default();
@@ -264,19 +259,17 @@ mod tests {
     }
 
     #[test]
-    fn editor_is_tracked_per_file_with_its_preview() {
+    fn editor_is_tracked_per_file() {
         let reg = Registry::default();
         reg.open_viewer("v1", "/a.md").unwrap();
 
-        assert_eq!(reg.open_editor("e1", "/a.md", "v1"), Ok(()));
-        assert_eq!(reg.open_editor("e2", "/a.md", "v1"), Err("e1".to_string()));
+        assert_eq!(reg.open_editor("e1", "/a.md"), Ok(()));
+        assert_eq!(reg.open_editor("e2", "/a.md"), Err("e1".to_string()));
         assert_eq!(reg.file_of("e1"), Some("/a.md".to_string()));
-        assert_eq!(reg.preview_of("e1"), Some("v1".to_string()));
-        assert_eq!(reg.preview_of("v1"), None);
 
         // An editor closing drops no file: the viewer still shows it.
         assert_eq!(reg.close("e1"), Change::default());
         assert_eq!(reg.file_of("e1"), None);
-        assert_eq!(reg.open_editor("e2", "/a.md", "v1"), Ok(()));
+        assert_eq!(reg.open_editor("e2", "/a.md"), Ok(()));
     }
 }

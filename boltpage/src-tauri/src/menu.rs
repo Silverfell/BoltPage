@@ -1,12 +1,10 @@
 use crate::constants::*;
 use crate::prefs;
 use base64::Engine;
-use serde::{Deserialize, Serialize};
-use std::path::Path;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
+use tauri::AppHandle;
 #[cfg(not(target_os = "macos"))]
 use tauri::Manager;
-use tauri::{AppHandle, Emitter};
 
 /// Encode a file path into an Open Recent menu item id.
 fn recent_menu_id(path: &str) -> String {
@@ -26,30 +24,22 @@ pub(crate) fn decode_recent_menu_id(id: &str) -> Option<String> {
 
 /// Display label for an Open Recent entry: "name (dir)", with the home
 /// directory abbreviated to ~.
-fn recent_menu_label(path: &str) -> String {
-    let p = Path::new(path);
-    let name = p
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| path.to_string());
-    let dir = p
-        .parent()
-        .map(|d| d.to_string_lossy().to_string())
-        .unwrap_or_default();
+fn recent_menu_label(file: &prefs::RecentFile) -> String {
+    let name = &file.display_name;
     let dir = match std::env::var("HOME") {
-        Ok(home) if !home.is_empty() && dir.starts_with(&home) => {
-            format!("~{}", &dir[home.len()..])
+        Ok(home) if !home.is_empty() && file.directory.starts_with(&home) => {
+            format!("~{}", &file.directory[home.len()..])
         }
-        _ => dir,
+        _ => file.directory.clone(),
     };
     if dir.is_empty() {
-        name
+        name.clone()
     } else {
         format!("{name} ({dir})")
     }
 }
 
-// Rebuild the native application menu, including a dynamic Window submenu
+/// Rebuild the whole menu, so Open Recent and the Window list are current.
 pub(crate) fn rebuild_app_menu(app: &AppHandle) -> tauri::Result<()> {
     // macOS application menu (mirrors HIG: About, Services, Hide, Quit)
     #[cfg(target_os = "macos")]
@@ -84,21 +74,16 @@ pub(crate) fn rebuild_app_menu(app: &AppHandle) -> tauri::Result<()> {
                 .build(app)?,
         )
         .item(&{
-            // Open Recent: rebuilt with the rest of the menu whenever recents
-            // change (push_to_recents triggers a rebuild).
+            // Rebuilt with the rest of the menu whenever recents change.
             let mut recent_builder = SubmenuBuilder::new(app, "Open Recent");
-            let mut any = false;
-            for path in prefs::read_recent_paths(app)
-                .iter()
-                .filter(|p| Path::new(p).exists())
-            {
+            let recents = prefs::recent_files(app);
+            for file in &recents {
                 recent_builder = recent_builder.item(
-                    &MenuItemBuilder::with_id(recent_menu_id(path), recent_menu_label(path))
+                    &MenuItemBuilder::with_id(recent_menu_id(&file.path), recent_menu_label(file))
                         .build(app)?,
                 );
-                any = true;
             }
-            if any {
+            if !recents.is_empty() {
                 recent_builder = recent_builder.separator();
             }
             recent_builder
@@ -254,7 +239,7 @@ pub(crate) fn rebuild_app_menu(app: &AppHandle) -> tauri::Result<()> {
     };
     let window_menu = window_menu_builder.build()?;
 
-    // Help menu (About duplicated into app menu on macOS; Windows keeps it here)
+    // Help menu (About lives in the app menu on macOS)
     #[allow(unused_mut)]
     let mut help_menu_builder = SubmenuBuilder::new(app, "Help");
 
@@ -272,7 +257,6 @@ pub(crate) fn rebuild_app_menu(app: &AppHandle) -> tauri::Result<()> {
 
     let help_menu = help_menu_builder.build()?;
 
-    // Build and set the menu
     let mut menu_builder = MenuBuilder::new(app);
 
     #[cfg(target_os = "macos")]
@@ -291,104 +275,6 @@ pub(crate) fn rebuild_app_menu(app: &AppHandle) -> tauri::Result<()> {
     // Only a menu that is already in the menu bar can take this role.
     #[cfg(target_os = "macos")]
     window_menu.set_as_windows_menu_for_nsapp()?;
-    Ok(())
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub(crate) struct ScrollSyncPayload {
-    pub source: String,
-    pub file_path: String,
-    pub kind: String,
-    pub line: Option<u32>,
-    pub percent: Option<f64>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub(crate) struct EditorWindowClosedPayload {
-    pub preview_window: String,
-    pub file_path: String,
-}
-
-/// Unsaved editor buffer, broadcast on type (debounced in JS) so previews can
-/// render ahead of the autosave/watcher roundtrip.
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub(crate) struct EditorBufferPayload {
-    pub source: String,
-    pub file_path: String,
-    pub kind: String,
-    pub content: String,
-}
-
-#[tauri::command]
-pub(crate) fn broadcast_editor_buffer(
-    app: AppHandle,
-    payload: EditorBufferPayload,
-) -> Result<(), String> {
-    app.emit(EVENT_EDITOR_BUFFER_CHANGED, &payload)
-        .map_err(|e| format!("Failed to broadcast editor buffer: {e}"))
-}
-
-#[tauri::command]
-pub(crate) fn broadcast_theme_change(app: AppHandle, theme: String) -> Result<(), String> {
-    app.emit(EVENT_THEME_CHANGED, &theme)
-        .map_err(|e| format!("Failed to broadcast theme change: {e}"))?;
-    Ok(())
-}
-
-#[tauri::command]
-pub(crate) fn broadcast_toolbar_density_change(
-    app: AppHandle,
-    density: String,
-) -> Result<(), String> {
-    app.emit(EVENT_TOOLBAR_DENSITY_CHANGED, &density)
-        .map_err(|e| format!("Failed to broadcast toolbar density change: {e}"))?;
-    Ok(())
-}
-
-#[tauri::command]
-pub(crate) fn broadcast_font_size_change(app: AppHandle, font_size: u16) -> Result<(), String> {
-    app.emit(EVENT_FONT_SIZE_CHANGED, &font_size)
-        .map_err(|e| format!("Failed to broadcast font size change: {e}"))?;
-    Ok(())
-}
-
-#[tauri::command]
-pub(crate) fn broadcast_scroll_sync(
-    app: AppHandle,
-    payload: ScrollSyncPayload,
-) -> Result<(), String> {
-    app.emit(EVENT_SCROLL_SYNC, &payload)
-        .map_err(|e| format!("Failed to broadcast scroll sync: {e}"))
-}
-
-#[tauri::command]
-pub(crate) fn broadcast_editor_window_closed(
-    app: AppHandle,
-    payload: EditorWindowClosedPayload,
-) -> Result<(), String> {
-    app.emit(EVENT_EDITOR_WINDOW_CLOSED, &payload)
-        .map_err(|e| format!("Failed to broadcast editor close event: {e}"))
-}
-
-#[tauri::command]
-pub(crate) fn get_syntax_css(theme: String) -> Result<String, String> {
-    markrust_core::get_syntax_theme_css(&theme)
-        .ok_or_else(|| "Failed to generate syntax CSS".to_string())
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub(crate) struct FontFamilyPayload {
-    pub document: Option<String>,
-    pub editor: Option<String>,
-}
-
-#[tauri::command]
-pub(crate) fn broadcast_font_family_change(
-    app: AppHandle,
-    payload: FontFamilyPayload,
-) -> Result<(), String> {
-    app.emit(EVENT_FONT_FAMILY_CHANGED, &payload)
-        .map_err(|e| format!("Failed to broadcast font family change: {e}"))?;
     Ok(())
 }
 

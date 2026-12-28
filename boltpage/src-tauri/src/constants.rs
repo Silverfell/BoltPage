@@ -54,16 +54,8 @@ pub const MENU_ABOUT: &str = "about";
 // The Clear id must NOT share the prefix or strip_prefix would decode it.
 pub const MENU_RECENT_PREFIX: &str = "recent-file-";
 pub const MENU_RECENT_CLEAR: &str = "recent-clear";
-
-// Scroll sync kinds (ScrollSyncPayload.kind) — used by JS only
-#[allow(dead_code)]
-pub const KIND_MARKDOWN: &str = "markdown";
-#[allow(dead_code)]
-pub const KIND_JSON: &str = "json";
-#[allow(dead_code)]
-pub const KIND_YAML: &str = "yaml";
-#[allow(dead_code)]
-pub const KIND_TXT: &str = "txt";
+// Window submenu: item ids are MENU_WINDOW_PREFIX + window label.
+pub const MENU_WINDOW_PREFIX: &str = "window-";
 
 // Recent files cap (most-recent first)
 pub const MAX_RECENT_FILES: usize = 10;
@@ -72,4 +64,3 @@ pub const MAX_RECENT_FILES: usize = 10;
 pub const WINDOW_PREFIX_MARKDOWN: &str = "markdown-";
 pub const WINDOW_PREFIX_EDITOR: &str = "editor-";
 pub const WINDOW_PREFIX_FILE: &str = "markdown-file-";
-pub const MENU_WINDOW_PREFIX: &str = "window-";

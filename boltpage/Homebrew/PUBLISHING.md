@@ -20,11 +20,11 @@ you **must** update the cask and push it to the tap. Otherwise existing users'
 `brew upgrade --cask boltpage` never sees the new version.
 
 The release flow is a `dev` -> `main` PR, then a lightweight tag on `main`.
-From the pushed tag, `./release-build.sh` (repo root) runs the rest in order:
+From the pushed tag, `./finish-release.sh` (repo root) runs the rest in order:
 it checks that `v<version>` is on GitHub and its commit is on `main`, waits
 (an hour by default) for the Release to be published with both DMGs and the
 Windows installer, runs `update-cask.sh`, and reminds you to commit the cask on
-`dev`. It builds nothing locally. `DRY_RUN=1 ./release-build.sh` does the same
+`dev`. It builds nothing locally. `DRY_RUN=1 ./finish-release.sh` does the same
 checks and passes `DRY_RUN` on to `update-cask.sh`.
 
 To run only the cask step, use the script from the repo root:
@@ -69,9 +69,9 @@ brew install --cask boltpage
 
 Notes
 - `auto_updates false` is correct (no in-app updater).
-- The cask intentionally has no `depends_on macos:` minimum: current Homebrew
-  has disabled that stanza ("no replacement"). The app enforces its 10.13 floor
-  (`bundle.macOS.minimumSystemVersion` in `tauri.conf.json`) at runtime.
+- The cask intentionally has no `depends_on macos:` minimum: Homebrew rejects
+  one as old as the app's 10.13 (`bundle.macOS.minimumSystemVersion` in
+  `tauri.conf.json`), which the app enforces at runtime.
 - The `zap` stanza removes app data and preferences; verify paths after a run.
 
 Promoting to Homebrew core (later)

@@ -1,3 +1,8 @@
+mod json;
+
+pub use json::format_json;
+
+use json::render_json;
 use pulldown_cmark::{html, CowStr, Event, Options, Parser, Tag, TagEnd};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -13,8 +18,7 @@ static ATTR_RE: OnceLock<regex::Regex> = OnceLock::new();
 static SLUG_STRIP_RE: OnceLock<regex::Regex> = OnceLock::new();
 
 // Vendored .sublime-syntax packs for languages absent from syntect's
-// default-fancy bundle. Embedded at compile-time via include_str! so the
-// shipped binary carries them without runtime filesystem access.
+// default-fancy bundle.
 // Sources: sharkdp/bat (Apache-2.0) for INI/Kotlin/Swift/TypeScript/TSX;
 // asbjornenge/Docker.tmbundle (MIT) for Dockerfile; braver/SublimeSass (MIT)
 // for SCSS; sublimehq/Packages (permissive) for TOML.
@@ -54,17 +58,12 @@ fn get_theme_set() -> &'static ThemeSet {
     THEME_SET.get_or_init(ThemeSet::load_defaults)
 }
 
-/// Cached ammonia sanitizer.
-///
-/// Adds `class` to the generic-attribute whitelist so that syntect's
-/// `ClassedHTMLGenerator` output (many dot-split class names per token)
-/// survives sanitization, along with our own trusted classes on
-/// `<div class="callout …">`, `<span class="math …">`, `<pre class="mermaid">`.
-/// Dangerous tags (script, iframe, object, etc.) are still excluded by
-/// ammonia's default tag whitelist.
+/// Ammonia's defaults plus the tags and attributes the renderer emits. Script,
+/// iframe and object stay excluded by ammonia's default tag list.
 fn sanitizer() -> &'static ammonia::Builder<'static> {
     SANITIZER.get_or_init(|| {
         let mut b = ammonia::Builder::default();
+        // syntect's token classes, and our callout, math and mermaid classes.
         b.add_generic_attributes(&["class"]);
         // `id` is needed for in-document anchors (footnote refs/definitions,
         // raw-HTML ids). The frontend prefixes every preview id with "md-"
@@ -148,6 +147,15 @@ fn highlight_code(text: &str, syntax_tokens: &[&str], lang_class: &str) -> Resul
     Ok(format!(
         "<div class=\"highlight\"><pre><code class=\"language-{lang_class}\">{highlighted}</code></pre></div>"
     ))
+}
+
+/// A fenced block in colour; None without a language, or for one that has no
+/// syntax here.
+fn highlight_fence(text: &str, lang: &str) -> Option<String> {
+    if lang.is_empty() {
+        return None;
+    }
+    highlight_code(text, &[&syntax_token(lang)], lang).ok()
 }
 
 const CALLOUT_KINDS: [&str; 5] = ["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION"];
@@ -245,7 +253,7 @@ fn syntax_token(language: &str) -> String {
     .to_string()
 }
 
-// The three regexes below read ammonia's serialized output, where every
+// The tag and attribute regexes read ammonia's serialized output, where every
 // attribute is written `name="value"` and `<` in text is always escaped.
 
 /// One tag: closing slash, name, attribute run.
@@ -272,7 +280,7 @@ fn slug_strip_regex() -> &'static regex::Regex {
 /// dashes. Unicode letters/digits are kept (GitHub keeps them too), so
 /// non-ASCII headings get distinct, linkable slugs.
 fn slugify(text: &str) -> String {
-    // The whitespace set of JavaScript's `trim`, where this rule came from.
+    // Same whitespace set as JavaScript's `trim`.
     let trimmed =
         text.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}');
     slug_strip_regex()
@@ -412,6 +420,42 @@ fn assign_heading_ids(html: &str) -> String {
         .into_owned()
 }
 
+/// A block whose source the preview's scripts render: math or a diagram.
+pub struct SourceBlock {
+    pub kind: &'static str,
+    /// The markup around the escaped source.
+    pub open: &'static str,
+    pub close: &'static str,
+}
+
+const MATH_INLINE: SourceBlock = SourceBlock {
+    kind: "math-inline",
+    open: r#"<span class="math math-inline">"#,
+    close: "</span>",
+};
+const MATH_DISPLAY: SourceBlock = SourceBlock {
+    kind: "math-display",
+    open: r#"<div class="math math-display">"#,
+    close: "</div>",
+};
+const MERMAID: SourceBlock = SourceBlock {
+    kind: "mermaid",
+    open: r#"<pre class="mermaid">"#,
+    close: "</pre>",
+};
+pub const SOURCE_BLOCKS: [SourceBlock; 3] = [MATH_INLINE, MATH_DISPLAY, MERMAID];
+
+impl SourceBlock {
+    fn event(&self, source: &str) -> Event<'static> {
+        Event::Html(CowStr::from(format!(
+            "{}{}{}",
+            self.open,
+            escape_html(source),
+            self.close
+        )))
+    }
+}
+
 /// What a document is rendered as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -422,16 +466,25 @@ pub enum Kind {
 }
 
 impl Kind {
+    pub const ALL: [Kind; 4] = [Kind::Markdown, Kind::Json, Kind::Yaml, Kind::Txt];
+
+    /// The file extensions of this kind, in lowercase.
+    pub fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Kind::Markdown => &["md", "markdown", "mdown", "mkd", "mkdn"],
+            Kind::Json => &["json"],
+            Kind::Yaml => &["yaml", "yml"],
+            Kind::Txt => &["txt"],
+        }
+    }
+
     /// Kind for a file extension (no dot, any case); `None` when the
     /// extension is not one this crate renders.
     pub fn from_extension(ext: &str) -> Option<Kind> {
-        match ext.to_ascii_lowercase().as_str() {
-            "md" | "markdown" | "mdown" | "mkd" | "mkdn" => Some(Kind::Markdown),
-            "json" => Some(Kind::Json),
-            "yaml" | "yml" => Some(Kind::Yaml),
-            "txt" => Some(Kind::Txt),
-            _ => None,
-        }
+        let ext = ext.to_ascii_lowercase();
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.extensions().contains(&ext.as_str()))
     }
 }
 
@@ -468,9 +521,8 @@ fn render_markdown(content: &str) -> String {
     let mut in_code_block = false;
     let mut code_block_lang = String::new();
     let mut code_block_content = String::new();
-    // YAML front matter (`---` fences at the very start of the document) is
-    // captured out of the event stream and re-emitted as a collapsed
-    // <details> block instead of leaking into the body as a broken heading.
+    // YAML front matter (`---` fences at the very start) is taken out of the
+    // event stream and shown as a collapsed <details> block.
     let mut in_metadata = false;
     let mut front_matter = String::new();
 
@@ -500,26 +552,9 @@ fn render_markdown(content: &str) -> String {
             Event::End(TagEnd::CodeBlock) => {
                 in_code_block = false;
                 if code_block_lang.eq_ignore_ascii_case("mermaid") {
-                    events.push(Event::Html(CowStr::from(format!(
-                        r#"<pre class="mermaid">{}</pre>"#,
-                        escape_html(&code_block_content)
-                    ))));
-                } else if !code_block_lang.is_empty() {
-                    if let Ok(block) = highlight_code(
-                        &code_block_content,
-                        &[&syntax_token(&code_block_lang)],
-                        &code_block_lang,
-                    ) {
-                        events.push(Event::Html(CowStr::from(block)));
-                    } else {
-                        events.push(Event::Start(Tag::CodeBlock(
-                            pulldown_cmark::CodeBlockKind::Fenced(CowStr::from(
-                                code_block_lang.clone(),
-                            )),
-                        )));
-                        events.push(Event::Text(CowStr::from(code_block_content.clone())));
-                        events.push(Event::End(TagEnd::CodeBlock));
-                    }
+                    events.push(MERMAID.event(&code_block_content));
+                } else if let Some(block) = highlight_fence(&code_block_content, &code_block_lang) {
+                    events.push(Event::Html(CowStr::from(block)));
                 } else {
                     events.push(Event::Start(Tag::CodeBlock(
                         pulldown_cmark::CodeBlockKind::Fenced(CowStr::from(
@@ -547,16 +582,10 @@ fn render_markdown(content: &str) -> String {
                 events.push(Event::Text(CowStr::from(format!("${text}$"))));
             }
             Event::InlineMath(text) => {
-                events.push(Event::Html(CowStr::from(format!(
-                    r#"<span class="math math-inline">{}</span>"#,
-                    escape_html(&text)
-                ))));
+                events.push(MATH_INLINE.event(&text));
             }
             Event::DisplayMath(text) => {
-                events.push(Event::Html(CowStr::from(format!(
-                    r#"<div class="math math-display">{}</div>"#,
-                    escape_html(&text)
-                ))));
+                events.push(MATH_DISPLAY.event(&text));
             }
             Event::TaskListMarker(_) => {
                 // The item just opened, with a paragraph between in a loose
@@ -588,283 +617,19 @@ fn render_markdown(content: &str) -> String {
 }
 
 pub fn get_syntax_theme_css(theme_name: &str) -> Option<String> {
-    let theme_set = get_theme_set();
-    let theme = match theme_name {
-        "dark" | "drac" => theme_set
-            .themes
-            .get("Monokai")
-            .or_else(|| theme_set.themes.get("base16-ocean.dark"))
-            .or_else(|| theme_set.themes.get("Solarized (dark)")),
-        _ => theme_set
-            .themes
-            .get("InspiredGitHub")
-            .or_else(|| theme_set.themes.get("base16-ocean.light"))
-            .or_else(|| theme_set.themes.get("Solarized (light)")),
-    }
-    .or_else(|| theme_set.themes.values().next())?;
+    let theme = get_theme_set().themes.get(match theme_name {
+        "dark" | "drac" => "base16-ocean.dark",
+        _ => "InspiredGitHub",
+    })?;
 
     let css = css_for_theme_with_class_style(theme, ClassStyle::Spaced).ok()?;
     Some(css)
 }
 
-/// Deepest JSON nesting laid out; the limit serde_json applies to values.
-const MAX_JSON_DEPTH: usize = 128;
-
-/// A piece of laid-out JSON.
-#[derive(Clone, Copy)]
-enum JsonPiece {
-    String,
-    Number,
-    /// true, false or null
-    Word,
-    /// One of `{` `}` `[` `]` `,` `:`
-    Mark,
-    Space,
-}
-
-/// Lay out JSON source for reading: one member per line, two-space indent.
-/// Only the whitespace between tokens changes. Key order, repeated keys,
-/// number text, string escapes and a final newline stay as written, so the
-/// result can be saved over the source.
-pub fn format_json(source: &str) -> Result<String, String> {
-    let mut out = String::with_capacity(source.len() + source.len() / 2);
-    lay_out_json(source, |_, text| out.push_str(text))?;
-    if source.ends_with('\n') {
-        out.push('\n');
-    }
-    Ok(out)
-}
-
-/// JSON as the preview shows it. The general highlighter wraps every token,
-/// quote mark and nesting level; on a large file that made most of the page
-/// and seconds of waiting. This writes only the spans that change a colour:
-/// quotes, colons and square brackets take the colour of the block itself
-/// (`.json-document` in styles.css).
-fn render_json(source: &str) -> Result<String, String> {
-    let mut page = JsonPage {
-        html: String::with_capacity(source.len() * 6),
-        in_text: false,
-        depth: 0,
-        object_depth: None,
-        value: JsonValue::None,
-    };
-    page.html.push_str(
-        r#"<div class="highlight"><pre class="json-document"><code class="language-json">"#,
-    );
-    lay_out_json(source, |piece, text| page.push(piece, text))?;
-    page.end_text();
-    page.html.push_str("\n</code></pre></div>");
-    Ok(page.html)
-}
-
-/// The value of an outermost object's member.
-#[derive(PartialEq)]
-enum JsonValue {
-    None,
-    /// The colon is written, the value is not.
-    Next,
-    /// Inside the span around the value.
-    Open,
-}
-
-struct JsonPage {
-    html: String,
-    /// Inside a run of braces and commas, which have the text colour.
-    in_text: bool,
-    /// Brackets open now.
-    depth: usize,
-    /// The light theme tells the keys of an outermost object from everything
-    /// deeper by the spans around the object and around each of its values.
-    /// This is the depth of its members while inside one.
-    object_depth: Option<usize>,
-    value: JsonValue,
-}
-
-impl JsonPage {
-    fn push(&mut self, piece: JsonPiece, text: &str) {
-        if self.value == JsonValue::Next
-            && (matches!(piece, JsonPiece::String) || matches!(text, "{" | "["))
-        {
-            self.end_text();
-            self.html
-                .push_str(r#"<span class="meta structure dictionary value json">"#);
-            self.value = JsonValue::Open;
-        }
-        match piece {
-            JsonPiece::Space => self.html.push_str(text),
-            JsonPiece::Mark => self.push_mark(text),
-            JsonPiece::Number => self.push_span("constant numeric json", text),
-            JsonPiece::Word => self.push_span("constant language json", text),
-            JsonPiece::String => {
-                self.end_text();
-                self.html.push_str("&quot;");
-                if text.len() > 2 {
-                    self.html
-                        .push_str(r#"<span class="string quoted double json">"#);
-                    push_json_string(&mut self.html, &text[1..text.len() - 1]);
-                    self.html.push_str("</span>");
-                }
-                self.html.push_str("&quot;");
-            }
-        }
-    }
-
-    fn push_mark(&mut self, mark: &str) {
-        let of_object = self.object_depth == Some(self.depth);
-        match mark {
-            "{" if self.object_depth.is_none() => {
-                self.end_text();
-                self.html
-                    .push_str(r#"<span class="meta structure dictionary json">"#);
-                self.object_depth = Some(self.depth + 1);
-            }
-            ":" if of_object => self.value = JsonValue::Next,
-            "," | "}" if of_object => {
-                if self.value == JsonValue::Open {
-                    self.end_text();
-                    self.html.push_str("</span>");
-                }
-                self.value = JsonValue::None;
-            }
-            _ => {}
-        }
-        if matches!(mark, "{" | "}" | ",") {
-            if !self.in_text {
-                self.html.push_str(r#"<span class="json-text">"#);
-                self.in_text = true;
-            }
-        } else {
-            self.end_text();
-        }
-        self.html.push_str(mark);
-        match mark {
-            "{" | "[" => self.depth += 1,
-            "}" | "]" => self.depth -= 1,
-            _ => {}
-        }
-        if mark == "}" && of_object {
-            self.end_text();
-            self.html.push_str("</span>");
-            self.object_depth = None;
-        }
-    }
-
-    fn push_span(&mut self, class: &str, text: &str) {
-        self.end_text();
-        self.html
-            .push_str(&format!(r#"<span class="{class}">{text}</span>"#));
-    }
-
-    fn end_text(&mut self) {
-        if self.in_text {
-            self.html.push_str("</span>");
-            self.in_text = false;
-        }
-    }
-}
-
-/// The inside of a string token as HTML, its backslash escapes marked for the
-/// theme.
-fn push_json_string(out: &mut String, text: &str) {
-    let mut rest = text;
-    while let Some(at) = rest.find('\\') {
-        out.push_str(&escape_html(&rest[..at]));
-        // Valid JSON: \uXXXX, or one ASCII character after the backslash.
-        let len = if rest.as_bytes()[at + 1] == b'u' {
-            6
-        } else {
-            2
-        };
-        out.push_str(r#"<span class="constant character escape json">"#);
-        out.push_str(&escape_html(&rest[at..at + len]));
-        out.push_str("</span>");
-        rest = &rest[at + len..];
-    }
-    out.push_str(&escape_html(rest));
-}
-
-/// Pass laid-out JSON to `emit`, piece by piece.
-fn lay_out_json(source: &str, mut emit: impl FnMut(JsonPiece, &str)) -> Result<(), String> {
-    use JsonPiece::{Mark, Number, Space, String, Word};
-
-    serde_json::from_str::<serde::de::IgnoredAny>(source)
-        .map_err(|e| format!("Invalid JSON: {e}"))?;
-
-    fn new_line(emit: &mut impl FnMut(JsonPiece, &str), depth: usize) {
-        emit(Space, "\n");
-        for _ in 0..depth {
-            emit(Space, "  ");
-        }
-    }
-
-    // The source is valid JSON from here on, so every string is closed and
-    // every bracket matched.
-    let bytes = source.as_bytes();
-    let mut depth = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        let start = i;
-        i += 1;
-        match bytes[start] {
-            b' ' | b'\t' | b'\n' | b'\r' => {}
-            b'"' => {
-                while bytes[i] != b'"' {
-                    i += if bytes[i] == b'\\' { 2 } else { 1 };
-                }
-                i += 1;
-                emit(String, &source[start..i]);
-            }
-            b'{' | b'[' => {
-                emit(Mark, &source[start..i]);
-                while bytes[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                if matches!(bytes[i], b'}' | b']') {
-                    emit(Mark, &source[i..i + 1]);
-                    i += 1;
-                } else {
-                    depth += 1;
-                    if depth > MAX_JSON_DEPTH {
-                        return Err("Invalid JSON: nested too deeply".to_string());
-                    }
-                    new_line(&mut emit, depth);
-                }
-            }
-            b'}' | b']' => {
-                depth -= 1;
-                new_line(&mut emit, depth);
-                emit(Mark, &source[start..i]);
-            }
-            b',' => {
-                emit(Mark, ",");
-                new_line(&mut emit, depth);
-            }
-            b':' => {
-                emit(Mark, ":");
-                emit(Space, " ");
-            }
-            first => {
-                while i < bytes.len()
-                    && !bytes[i].is_ascii_whitespace()
-                    && !matches!(bytes[i], b',' | b'}' | b']')
-                {
-                    i += 1;
-                }
-                let piece = if first.is_ascii_alphabetic() {
-                    Word
-                } else {
-                    Number
-                };
-                emit(piece, &source[start..i]);
-            }
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::json::MAX_JSON_DEPTH;
 
     fn markdown(source: &str) -> String {
         render(Kind::Markdown, source).unwrap()
@@ -989,7 +754,8 @@ mod tests {
         let deep = |n: usize| format!("{}1{}", "[".repeat(n), "]".repeat(n));
         assert!(format_json(&deep(MAX_JSON_DEPTH)).is_ok());
         assert!(format_json(&deep(200_000)).is_err());
-        // RUSTSEC-2026-0650: this key used to reach serde_json's RawValue.
+        // RUSTSEC-2026-0650: a document key must not be taken for serde_json's
+        // RawValue marker.
         let raw = r#"{"$serde_json::private::RawValue":"{\"a\":1}"}"#;
         assert!(shown_text(&render(Kind::Json, raw).unwrap()).contains("private::RawValue"));
     }
@@ -1197,7 +963,7 @@ mod tests {
     #[test]
     fn unclosed_leading_dashes_stay_a_thematic_break() {
         // A doc that opens with `---` but never closes it must not have its
-        // body swallowed as metadata (verified against pulldown-cmark 0.12).
+        // body swallowed as metadata.
         let out = markdown("---\n\nHello world\n");
         assert!(out.contains("<hr"), "got: {out}");
         assert!(out.contains("Hello world"), "got: {out}");
@@ -1255,7 +1021,7 @@ mod tests {
         assert!(out.contains(r#"<h1 id="intro">"#), "got: {out}");
         assert!(out.contains(r#"<h2 id="intro-1">"#), "got: {out}");
         assert!(out.contains(r#"<h3 id="intro-2">"#), "got: {out}");
-        // No collision check against an earlier counter id: same as before.
+        // Counter ids are not checked against headings that already have that slug.
         assert!(out.contains(r#"<h1 id="intro-1">"#), "got: {out}");
     }
 
@@ -1299,7 +1065,6 @@ mod tests {
     fn syntect_classes_survive_sanitization() {
         let out = markdown("```rust\nfn main() { println!(\"hi\"); }\n```\n");
         // syntect emits spans with `class="source rust …"` (ClassStyle::Spaced).
-        // The old ammonia::clean stripped them; the Builder keeps class now.
         assert!(
             out.contains(r#"<span class="source rust"#),
             "syntect classes stripped; got: {out}"
@@ -1328,9 +1093,7 @@ mod tests {
         assert!(out.contains("footnote"), "footnote missing: {out}");
     }
 
-    /// Verifies that the syntaxes we expect to be present in syntect's
-    /// `default-fancy` feature are, in fact, present. These are the ones
-    /// confirmed by an audit run against syntect 5.2 on 2026-04-23.
+    /// Languages expected from syntect's own `default-fancy` bundle.
     #[test]
     fn syntax_set_covers_core_languages() {
         let set = SyntaxSet::load_defaults_newlines();
@@ -1350,11 +1113,10 @@ mod tests {
         );
     }
 
-    /// Asserts that every token covered by the vendored `syntaxes/` pack is
-    /// resolvable via `get_syntax_set()` — i.e. the previously-reported gaps
-    /// (ts, tsx, swift, scss, kotlin, toml, dockerfile, ini) are all bundled.
+    /// Every language in the vendored `syntaxes/` pack resolves through
+    /// `get_syntax_set()`.
     #[test]
-    fn bundled_syntax_set_covers_previously_reported_gaps() {
+    fn vendored_syntaxes_are_bundled() {
         let set = get_syntax_set();
         let required = [
             "ts",

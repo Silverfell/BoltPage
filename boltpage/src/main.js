@@ -1,26 +1,10 @@
 import {
-    LINE_HEIGHT_FALLBACK_MULTIPLIER,
-    MIN_FONT_SIZE,
-    MAX_FONT_SIZE,
-    parsePx,
-    escapeHtml,
-    directoryFromPath,
     kindFromPath,
-    kindLabel,
-    nextFindIndex,
-    buildFindRegex,
-    collectFindMatches,
     applyThemeToDocument,
     applyFontFamily,
     resolveFontStack,
-    setupKeyboardShortcuts,
-    setupChordShortcuts,
-    createCommandPalette,
     setBadgeState,
-    matchForSearchHit,
-    IS_MAC,
-    platformShortcuts,
-    localizeShortcutLabels,
+    showFontSize,
 } from './shared.js';
 import {
     EVENT_FILE_CHANGED,
@@ -46,45 +30,52 @@ import {
 } from './constants.js';
 import { createPreviewPatcher, collectRenderTargets } from './preview-patcher.js';
 import { createScrollSync } from './scroll-sync.js';
-import { createAppearance } from './appearance.js';
+import { createAppearance, savePreference } from './appearance.js';
 import { createFindBar } from './find-bar.js';
 import { createCommands } from './commands.js';
+import { createCommandPalette } from './command-palette.js';
+import { IS_MAC, setupKeyboardShortcuts, setupChordShortcuts, showShortcuts } from './shortcuts.js';
+import { createPreviewFind } from './preview-find.js';
+import { createLinePositions } from './line-positions.js';
+import { createRichBlocks } from './rich-blocks.js';
+import { createWorkspace } from './workspace.js';
 
 const { invoke } = window.__TAURI__.core;
 const { getCurrentWindow } = window.__TAURI__.window;
 const { listen } = window.__TAURI__.event;
 
 const appWindow = getCurrentWindow();
+const previewContainer = document.getElementById('markdown-content');
+const contentEl = document.querySelector('.content-wrapper'); // scrolls the preview
 
 let currentFilePath = null;
 // Last path registered with open_tracked_file. Window-created opens are
 // registered by Rust, so this is seeded with the initial path at boot.
 let lastTrackedPath = null;
-let currentKind = KIND_MARKDOWN; // KIND_JSON | KIND_MARKDOWN | KIND_TXT | KIND_PDF
+let currentKind = KIND_MARKDOWN;
 let currentPdfUrl = null;
-let currentWritable = null;
-let contentEl = null; // scrolling container (.content-wrapper)
 let updateStatusTimeout = null;
-let commandPalette = null;
-let katexReady = null;
-let mermaidReady = null;
+let tocVisible = true;
+let tocScrollDebounce = null;
 
-// Cache offset calculations to avoid repeated DOM walking
-let cachedPreMetrics = null;
+const linePositions = createLinePositions({
+    container: previewContainer,
+    scroller: contentEl,
+    kind: () => currentKind,
+});
 
-// Theme, font size, fonts and toolbar density, synced across windows (see
-// appearance.js). Each effect is what this window does to show a value.
+// Synced prefs (appearance.js) and how this window shows them.
 const appearance = createAppearance({ invoke, listen, effects: {
     theme: async (theme) => {
         applyThemeToDocument(theme);
         updateViewMenuState();
         await ensureSyntaxCss(theme);
-        reRenderMermaidForTheme().catch(() => {});
+        richBlocks.redrawMermaid().catch(() => {});
     },
     fontSize: (fontSize) => {
-        const anchor = currentFilePath && contentEl ? scrollSync.top() : null;
+        const anchor = currentFilePath ? scrollSync.top() : null;
         document.documentElement.style.setProperty('--document-font-size', `${fontSize}px`);
-        cachedPreMetrics = null;
+        linePositions.invalidate();
         updateViewMenuState();
         requestAnimationFrame(() => scrollSync.scrollTo(anchor));
     },
@@ -102,32 +93,19 @@ const appearance = createAppearance({ invoke, listen, effects: {
     },
 } });
 
-async function savePreference(key, value) {
-    try {
-        await invoke('save_preference_key', { key, value });
-    } catch (err) {
-        console.error('Failed to save preference:', err);
-    }
-}
-
-function changeFontSize(delta) {
-    appearance.set('fontSize', appearance.get('fontSize') + delta);
-}
-
-function isCurrentFileViewOnly() {
-    return currentKind === KIND_PDF || (currentFilePath && !isEditableType(currentFilePath));
+/** The document's headings, in order. */
+function headings() {
+    return previewContainer.querySelectorAll('h1, h2, h3, h4, h5, h6');
 }
 
 function currentSidebarModeLabel() {
     if (!currentFilePath) return 'Context Rail';
-    const headings = document.querySelectorAll('#markdown-content h1, #markdown-content h2, #markdown-content h3, #markdown-content h4, #markdown-content h5, #markdown-content h6');
-    return currentKind === KIND_MARKDOWN && headings.length > 0 ? 'Contents Rail' : 'Info Rail';
+    return currentKind === KIND_MARKDOWN && headings().length > 0 ? 'Contents Rail' : 'Info Rail';
 }
-
 
 function updateViewMenuState() {
     document.querySelectorAll('.theme-option').forEach(btn => {
-        btn.classList.toggle('active', btn.dataset.theme === appearance.get('theme'));
+        btn.classList.toggle('active', btn.dataset.themeChoice === appearance.get('theme'));
     });
 
     const railToggle = document.getElementById('rail-toggle-option');
@@ -147,13 +125,7 @@ function updateViewMenuState() {
     railToggle.classList.toggle('active', tocVisible);
     railToggle.setAttribute('aria-pressed', tocVisible ? 'true' : 'false');
 
-    const fontSizeIndicator = document.getElementById('font-size-indicator');
-    const fontSizeDecreaseBtn = document.getElementById('font-size-decrease-btn');
-    const fontSizeIncreaseBtn = document.getElementById('font-size-increase-btn');
-    const fontSize = appearance.get('fontSize');
-    if (fontSizeIndicator) fontSizeIndicator.textContent = `${fontSize}px`;
-    if (fontSizeDecreaseBtn) fontSizeDecreaseBtn.disabled = fontSize <= MIN_FONT_SIZE;
-    if (fontSizeIncreaseBtn) fontSizeIncreaseBtn.disabled = fontSize >= MAX_FONT_SIZE;
+    showFontSize('', appearance.get('fontSize'));
 
     document.querySelectorAll('.density-option').forEach(btn => {
         btn.classList.toggle('active', btn.dataset.density === appearance.get('toolbarDensity'));
@@ -167,6 +139,10 @@ function updateViewMenuState() {
     });
 }
 
+/** A button's tooltip: what it does and the key for it. */
+function withKeys(label, commandId) {
+    return `${label} (${commands.hint(commandId)})`;
+}
 
 function updateExportButtonState() {
     const exportBtn = document.getElementById('export-btn');
@@ -178,7 +154,7 @@ function updateExportButtonState() {
             : 'Open a file to export HTML';
     } else {
         exportBtn.removeAttribute('disabled');
-        exportBtn.title = platformShortcuts('Export HTML (Ctrl+Shift+E)');
+        exportBtn.title = withKeys('Export HTML', 'export-html');
     }
 }
 
@@ -196,7 +172,7 @@ function updateFindButtonState() {
         return;
     }
     findBtn.removeAttribute('disabled');
-    findBtn.title = platformShortcuts('Find (Ctrl+F)');
+    findBtn.title = withKeys('Find', 'find');
 }
 
 async function ensureSyntaxCss(theme) {
@@ -223,10 +199,8 @@ async function ensureSyntaxCss(theme) {
 }
 
 /**
- * Load the user's custom stylesheet into a <style> appended (or re-appended)
- * at the end of <head>, so it always wins the cascade over theme and syntax
- * styles. Reloaded on window focus; editing it externally then switching
- * back picks the changes up.
+ * Load the user's stylesheet into a <style> kept last in <head>, so it wins
+ * the cascade over theme and syntax styles.
  */
 async function ensureCustomCss() {
     try {
@@ -243,41 +217,8 @@ async function ensureCustomCss() {
     }
 }
 
-function ensureKatex() {
-    if (!katexReady) {
-        katexReady = new Promise((resolve, reject) => {
-            if (window.katex) return resolve(window.katex);
-            const s = document.createElement('script');
-            s.src = '/assets/vendor/katex/katex.min.js';
-            s.onload = () => resolve(window.katex);
-            s.onerror = reject;
-            document.head.appendChild(s);
-        });
-    }
-    return katexReady;
-}
-
-async function renderMath(scope) {
-    const nodes = collectRenderTargets(scope, '.math');
-    if (!nodes.length) return;
-    let katex;
-    try { katex = await ensureKatex(); }
-    catch (e) { console.error('Failed to load KaTeX:', e); return; }
-    for (const el of nodes) {
-        const display = el.classList.contains('math-display');
-        const src = el.textContent || '';
-        el.dataset.bpSrc = src;
-        try {
-            katex.render(src, el, { displayMode: display, throwOnError: false });
-        } catch (err) {
-            // Leave the original text on failure.
-            console.warn('KaTeX render failed for:', src, err);
-        }
-    }
-}
-
 // Every preview render goes through the patcher (see preview-patcher.js).
-const previewContainer = document.getElementById('markdown-content');
+const richBlocks = createRichBlocks({ container: previewContainer, theme: () => appearance.get('theme') });
 const previewPatcher = createPreviewPatcher({
     container: previewContainer,
     parse: (html) => {
@@ -285,118 +226,11 @@ const previewPatcher = createPreviewPatcher({
         range.selectNodeContents(previewContainer);
         return Array.from(range.createContextualFragment(html).childNodes);
     },
-    enhancers: [renderMath, renderMermaid, loadLocalImages],
-    find: { beforePatch: clearFindHighlights, afterPatch: () => findBar.contentChanged() },
+    enhancers: [richBlocks.renderMath, richBlocks.renderMermaid, loadLocalImages],
+    find: { beforePatch: () => previewFind.clearHighlights(), afterPatch: () => findBar.contentChanged() },
     onOutlineChanged: buildTOC,
-    onMetricsInvalidated: () => { cachedPreMetrics = null; },
+    onMetricsInvalidated: linePositions.invalidate,
 });
-
-function mermaidThemeForCurrent() {
-    return appearance.get('theme') === 'light' ? 'default' : 'dark';
-}
-
-function ensureMermaid() {
-    if (!mermaidReady) {
-        mermaidReady = new Promise((resolve, reject) => {
-            if (window.mermaid) return resolve(window.mermaid);
-            const s = document.createElement('script');
-            s.src = '/assets/vendor/mermaid/mermaid.min.js';
-            s.onload = () => {
-                try {
-                    window.mermaid.initialize({
-                        startOnLoad: false,
-                        theme: mermaidThemeForCurrent(),
-                        securityLevel: 'strict',
-                    });
-                } catch (err) {
-                    return reject(err);
-                }
-                resolve(window.mermaid);
-            };
-            s.onerror = reject;
-            document.head.appendChild(s);
-        });
-    }
-    return mermaidReady;
-}
-
-// Settles when every diagram asked for so far has been drawn, or has failed.
-let mermaidIdle = Promise.resolve();
-
-function renderMermaid(scope) {
-    const drawing = drawMermaid(scope);
-    mermaidIdle = Promise.all([mermaidIdle, drawing]);
-    return drawing;
-}
-
-async function drawMermaid(scope) {
-    const nodes = collectRenderTargets(scope, 'pre.mermaid');
-    if (!nodes.length) return;
-    let mermaid;
-    try { mermaid = await ensureMermaid(); }
-    catch (e) { console.error('Failed to load Mermaid:', e); return; }
-    // Stash the diagram source before mermaid replaces it with SVG, so theme
-    // changes can restore it and re-render (mermaid.run skips nodes that
-    // already carry data-processed).
-    for (const node of nodes) {
-        if (node.dataset.bpSrc === undefined) node.dataset.bpSrc = node.textContent;
-    }
-    try {
-        await mermaid.run({ nodes });
-    } catch (err) {
-        console.warn('Mermaid run failed:', err);
-    }
-}
-
-async function reRenderMermaidForTheme() {
-    if (!mermaidReady) return;
-    try {
-        const mermaid = await mermaidReady;
-        mermaid.initialize({
-            startOnLoad: false,
-            theme: mermaidThemeForCurrent(),
-            securityLevel: 'strict',
-        });
-    } catch (err) {
-        console.warn('Mermaid re-initialize failed:', err);
-    }
-    const container = document.getElementById('markdown-content');
-    if (!container) return;
-    // Restore each diagram's source and clear the processed marker, otherwise
-    // mermaid.run skips them and the old theme's SVG stays.
-    for (const node of container.querySelectorAll('pre.mermaid')) {
-        if (node.dataset.bpSrc !== undefined) {
-            node.removeAttribute('data-processed');
-            node.textContent = node.dataset.bpSrc;
-        }
-    }
-    await renderMermaid(container);
-}
-
-/** Math and diagrams as this preview renders them, for the exported file.
- *  Math becomes MathML, which needs neither KaTeX's stylesheet nor its fonts. */
-async function renderedBlocks() {
-    const blocks = [];
-    const math = previewContainer.querySelectorAll('.math');
-    if (math.length) {
-        const katex = await ensureKatex();
-        for (const el of math) {
-            const display = el.classList.contains('math-display');
-            const source = el.dataset.bpSrc ?? el.textContent;
-            blocks.push({
-                kind: display ? 'math-display' : 'math-inline',
-                source,
-                html: katex.renderToString(source, { displayMode: display, throwOnError: false, output: 'mathml' }),
-            });
-        }
-    }
-    await mermaidIdle;
-    for (const el of previewContainer.querySelectorAll('pre.mermaid')) {
-        const svg = el.querySelector('svg');
-        if (svg) blocks.push({ kind: 'mermaid', source: el.dataset.bpSrc, html: svg.outerHTML });
-    }
-    return blocks;
-}
 
 /** Show a short message in the header's status pill. */
 function flashStatus(text, tone, ms = 2500) {
@@ -415,7 +249,7 @@ async function exportHtml() {
             path: currentFilePath,
             theme: appearance.get('theme'),
             documentFontStack: resolveFontStack('document', appearance.get('documentFont')),
-            rendered: await renderedBlocks(),
+            rendered: await richBlocks.renderedBlocks(),
         });
         if (saved) flashStatus('Exported', 'success');
     } catch (err) {
@@ -424,291 +258,14 @@ async function exportHtml() {
     }
 }
 
-let tocScrollDebounce = null;
-let tocVisible = true;
-
-// --- Workspace folder (file tree + quick switcher) ---
-let workspaceFolder = null;
-let workspaceTabActive = 'outline'; // 'files' | 'outline'
-const expandedDirs = new Set();
-let workspaceFileIndex = [];
-let quickSwitcherPalette = null;
-
-async function initWorkspace() {
-    try {
-        workspaceFolder = await invoke('get_workspace_folder');
-    } catch (err) {
-        console.error('Failed to load workspace folder:', err);
-        workspaceFolder = null;
-    }
-    if (workspaceFolder && !currentFilePath) workspaceTabActive = 'files';
-    updateSidebarTabs();
-    if (workspaceFolder) {
-        // buildTOC owns sidebar visibility; with a workspace it shows the
-        // sidebar even before any file is open (Files tab).
-        buildTOC();
-        await refreshFileTree();
-    }
-}
-
-function updateSidebarTabs() {
-    const tabsRow = document.getElementById('sidebar-tabs');
-    const filesTab = document.getElementById('sidebar-tab-files');
-    const searchTab = document.getElementById('sidebar-tab-search');
-    const outlineTab = document.getElementById('sidebar-tab-outline');
-    const fileTree = document.getElementById('file-tree');
-    const searchPanel = document.getElementById('search-panel');
-    const tocNav = document.getElementById('toc-nav');
-    if (!tabsRow || !fileTree || !tocNav) return;
-
-    const hasWorkspace = !!workspaceFolder;
-    tabsRow.hidden = !hasWorkspace;
-    const showFiles = hasWorkspace && workspaceTabActive === 'files';
-    const showSearch = hasWorkspace && workspaceTabActive === 'search';
-    fileTree.hidden = !showFiles;
-    if (searchPanel) searchPanel.hidden = !showSearch;
-    tocNav.hidden = showFiles || showSearch;
-    const setTabState = (tab, active) => {
-        if (!tab) return;
-        tab.classList.toggle('active', active);
-        tab.setAttribute('aria-selected', active ? 'true' : 'false');
-    };
-    setTabState(filesTab, showFiles);
-    setTabState(searchTab, showSearch);
-    setTabState(outlineTab, !showFiles && !showSearch);
-    if (showFiles || showSearch) {
-        const sidebarLabel = document.querySelector('.sidebar-label');
-        const sidebarCaption = document.querySelector('.sidebar-caption');
-        if (sidebarLabel) sidebarLabel.textContent = showFiles ? 'Files' : 'Search';
-        if (sidebarCaption) {
-            sidebarCaption.textContent = String(workspaceFolder).split(/[/\\]/).pop() || workspaceFolder;
-        }
-    }
-}
-
-function setSidebarTab(tab) {
-    workspaceTabActive = tab;
-    updateSidebarTabs();
-    // Re-assert the outline labels buildTOC owns when switching back.
-    if (tab === 'outline') buildTOC();
-    if (tab === 'search') {
-        const input = document.getElementById('search-input');
-        if (input) { input.focus(); input.select(); }
-    }
-}
-
-// Refreshes can overlap (window focus, a new folder): the newest one counts.
-let treeRefresh = 0;
-
-async function refreshFileTree() {
-    const refresh = ++treeRefresh;
-    const tree = document.getElementById('file-tree');
-    if (!tree || !workspaceFolder) return;
-    const fresh = document.createElement('div');
-    await renderDirInto(fresh, workspaceFolder, 0);
-    if (refresh !== treeRefresh) return;
-    tree.replaceChildren(...fresh.childNodes);
-    updateTreeActiveFile();
-}
-
-async function renderDirInto(container, dirPath, depth) {
-    let entries;
-    try {
-        entries = await invoke('list_dir', { path: dirPath });
-    } catch (err) {
-        console.error('Failed to list folder:', err);
-        return;
-    }
-    for (const entry of entries) {
-        const row = document.createElement('button');
-        row.type = 'button';
-        row.className = 'tree-item ' + (entry.is_dir ? 'tree-dir' : 'tree-file');
-        row.style.paddingLeft = `${8 + depth * 14}px`;
-        row.textContent = entry.name;
-        row.title = entry.name;
-        row.dataset.path = entry.path;
-        container.appendChild(row);
-        if (entry.is_dir) {
-            const childrenBox = document.createElement('div');
-            childrenBox.className = 'tree-children';
-            container.appendChild(childrenBox);
-            row.addEventListener('click', async () => {
-                if (expandedDirs.has(entry.path)) {
-                    expandedDirs.delete(entry.path);
-                    row.classList.remove('expanded');
-                    childrenBox.innerHTML = '';
-                } else {
-                    expandedDirs.add(entry.path);
-                    row.classList.add('expanded');
-                    childrenBox.innerHTML = '';
-                    await renderDirInto(childrenBox, entry.path, depth + 1);
-                    updateTreeActiveFile();
-                }
-            });
-            if (expandedDirs.has(entry.path)) {
-                row.classList.add('expanded');
-                // Awaiting in the loop keeps fetches bounded to expanded dirs
-                // and renders the tree top-down; child boxes are pre-appended
-                // so sibling order is stable either way.
-                await renderDirInto(childrenBox, entry.path, depth + 1);
-            }
-        } else {
-            row.addEventListener('click', () => openFile(entry.path));
-        }
-    }
-}
-
-function updateTreeActiveFile() {
-    document.querySelectorAll('#file-tree .tree-file').forEach(el => {
-        el.classList.toggle('active', el.dataset.path === currentFilePath);
-    });
-}
-
-/** Show `folder` in the sidebar, or none when null. All windows share the
- *  folder, so this also runs when another window picked or closed it. */
-async function showWorkspaceFolder(folder) {
-    if (folder !== workspaceFolder) {
-        workspaceFolder = folder;
-        expandedDirs.clear();
-        workspaceFileIndex = [];
-        if (!folder) workspaceTabActive = 'outline';
-        else if (!currentFilePath) workspaceTabActive = 'files';
-        const tree = document.getElementById('file-tree');
-        if (tree) tree.innerHTML = '';
-        const searchResults = document.getElementById('search-results');
-        if (searchResults) searchResults.innerHTML = '';
-        const searchInput = document.getElementById('search-input');
-        if (searchInput) searchInput.value = '';
-        const searchStatus = document.getElementById('search-status');
-        if (searchStatus) searchStatus.hidden = true;
-    }
-    buildTOC();
-    updateSidebarTabs();
-    await refreshFileTree();
-}
-
-async function openFolder() {
-    try {
-        const folder = await invoke('open_folder_dialog');
-        if (!folder) return;
-        workspaceTabActive = 'files';
-        if (!tocVisible) toggleTOC();
-        await showWorkspaceFolder(folder);
-    } catch (err) {
-        console.error('Failed to open folder:', err);
-    }
-}
-
-async function closeFolder() {
-    try {
-        await invoke('clear_workspace_folder');
-    } catch (err) {
-        console.error('Failed to clear workspace folder:', err);
-        return;
-    }
-    await showWorkspaceFolder(null);
-}
-
-// --- Quick switcher (Cmd+O with a workspace folder) ---
-async function refreshWorkspaceIndex() {
-    try {
-        const res = await invoke('list_workspace_files');
-        workspaceFileIndex = res.files || [];
-        if (res.truncated) {
-            console.info(`Workspace index truncated at ${workspaceFileIndex.length} files.`);
-        }
-    } catch (err) {
-        console.error('Failed to index workspace:', err);
-        workspaceFileIndex = [];
-    }
-}
-
-function buildQuickSwitcherActions() {
-    const actions = [
-        { id: 'browse', label: 'Browse Files…', hint: 'dialog', run: () => openFile() },
-    ];
-    for (const f of workspaceFileIndex) {
-        actions.push({ id: f.path, label: f.name, run: () => openFile(f.path) });
-    }
-    return actions;
-}
-
-function ensureQuickSwitcher() {
-    if (quickSwitcherPalette) return quickSwitcherPalette;
-    quickSwitcherPalette = createCommandPalette(document.body, buildQuickSwitcherActions);
-    return quickSwitcherPalette;
-}
-
-// --- Workspace full-text search (Search tab) ---
-const SEARCH_TYPE_DEBOUNCE_MS = 250;
-let searchTypeTimer = null;
-let searchPanelBound = false;
-let lastSearchQuery = '';
-
-function initSearchPanel() {
-    if (searchPanelBound) return;
-    const input = document.getElementById('search-input');
-    if (!input) return;
-    searchPanelBound = true;
-    input.addEventListener('input', () => {
-        if (searchTypeTimer) clearTimeout(searchTypeTimer);
-        searchTypeTimer = setTimeout(() => runWorkspaceSearch(input.value), SEARCH_TYPE_DEBOUNCE_MS);
-    });
-    input.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') {
-            e.preventDefault();
-            if (searchTypeTimer) clearTimeout(searchTypeTimer);
-            runWorkspaceSearch(input.value);
-        }
-    });
-}
-
-async function runWorkspaceSearch(query) {
-    const results = document.getElementById('search-results');
-    const status = document.getElementById('search-status');
-    if (!results || !workspaceFolder) return;
-    lastSearchQuery = query;
-    let res;
-    try {
-        res = await invoke('search_workspace', { query });
-    } catch (err) {
-        console.error('Workspace search failed:', err);
-        return;
-    }
-    if (query !== lastSearchQuery) return; // a newer search superseded this one
-    results.innerHTML = '';
-    const hits = res.hits || [];
-    if (status) {
-        const trimmed = query.trim();
-        if (trimmed.length < 2) {
-            status.hidden = true;
-        } else {
-            status.hidden = false;
-            status.textContent = hits.length === 0
-                ? 'No matches'
-                : `${hits.length} match${hits.length === 1 ? '' : 'es'}${res.truncated ? ' (truncated)' : ''}`;
-        }
-    }
-    const frag = document.createDocumentFragment();
-    for (const hit of hits) {
-        const row = document.createElement('button');
-        row.type = 'button';
-        row.className = 'search-hit';
-        row.setAttribute('role', 'listitem');
-        const loc = document.createElement('span');
-        loc.className = 'search-hit-loc';
-        loc.textContent = `${hit.name}:${hit.line}`;
-        const preview = document.createElement('span');
-        preview.className = 'search-hit-preview';
-        preview.textContent = hit.preview;
-        row.appendChild(loc);
-        row.appendChild(preview);
-        row.title = `${hit.name}:${hit.line}`;
-        row.addEventListener('click', () => openSearchHit(hit, hits, query.trim()));
-        frag.appendChild(row);
-    }
-    results.appendChild(frag);
-}
+const workspace = createWorkspace({
+    invoke,
+    currentFile: () => currentFilePath,
+    openFile,
+    openHit: openSearchHit,
+    showSidebar: () => { if (!tocVisible) toggleTOC(); },
+    folderOrTabChanged: buildTOC,
+});
 
 /** Open a hit's file with the find bar on the match the hit stands for. */
 async function openSearchHit(hit, hits, query) {
@@ -716,91 +273,51 @@ async function openSearchHit(hit, hits, query) {
     if (currentFilePath !== hit.path) return; // another file was opened meanwhile
     findBar.open(query);
     const inFile = hits.filter(h => h.path === hit.path);
-    const index = matchForSearchHit(inFile.map(h => h.preview), inFile.indexOf(hit), query, findContexts());
-    if (index < 0) return;
-    currentFindIndex = index;
-    findBar.contentChanged(); // counts again, keeping this position
-    setActiveFindSpan(true);
-}
-
-/** Cmd+Shift+F: reveal the sidebar's Search tab (workspace required). */
-function openWorkspaceSearch() {
-    if (!workspaceFolder) {
-        console.info('Workspace search needs an open folder (Cmd+Shift+O).');
-        return;
-    }
-    if (!tocVisible) {
-        toggleTOC();
-        // With no file open toggleTOC only flips the pref; buildTOC applies
-        // the sidebar's show class (same pattern as openFolder).
-        buildTOC();
-    }
-    setSidebarTab('search');
+    previewFind.goToHit(inFile.map(h => h.preview), inFile.indexOf(hit), query, findBar.contentChanged);
 }
 
 /** Cmd+O / File > Open: fuzzy switcher when a workspace is set, dialog otherwise. */
-async function openFileSmart() {
-    if (!workspaceFolder) {
-        openFile();
-        return;
-    }
-    await refreshWorkspaceIndex();
-    ensureQuickSwitcher().open();
+function openFileSmart() {
+    return workspace.folder ? workspace.openSwitcher() : openFile();
+}
+
+/** Show the sidebar, or the button that opens it; neither while there is no
+ *  file and no folder to show in it. */
+function applySidebarVisibility() {
+    const hasContent = !!(currentFilePath || workspace.folder);
+    document.getElementById('toc-sidebar').classList.toggle('show', hasContent && tocVisible);
+    document.getElementById('toc-open-btn').hidden = !hasContent || tocVisible;
 }
 
 function buildTOC() {
     const tocNav = document.getElementById('toc-nav');
-    const tocSidebar = document.getElementById('toc-sidebar');
-    const tocOpenBtn = document.getElementById('toc-open-btn');
     const sidebarLabel = document.querySelector('.sidebar-label');
     const sidebarCaption = document.querySelector('.sidebar-caption');
-    if (!tocNav) return;
 
     tocNav.innerHTML = '';
+    applySidebarVisibility();
 
     if (!currentFilePath) {
-        // With a workspace folder the sidebar stays useful (Files tab) even
-        // before any file is open.
-        if (workspaceFolder) {
-            if (tocVisible) {
-                if (tocSidebar) tocSidebar.classList.add('show');
-                if (tocOpenBtn) tocOpenBtn.hidden = true;
-            } else {
-                if (tocSidebar) tocSidebar.classList.remove('show');
-                if (tocOpenBtn) tocOpenBtn.hidden = false;
-            }
-            updateViewMenuState();
-            updateSidebarTabs();
-            return;
-        }
-        if (tocSidebar) tocSidebar.classList.remove('show');
-        if (tocOpenBtn) tocOpenBtn.hidden = true;
         updateViewMenuState();
+        workspace.updateTabs();
         return;
     }
 
-    const headings = document.querySelectorAll('#markdown-content h1, #markdown-content h2, #markdown-content h3, #markdown-content h4, #markdown-content h5, #markdown-content h6');
-    const isMarkdownWithHeadings = currentKind === KIND_MARKDOWN && headings.length > 0;
+    const found = headings();
+    const isMarkdownWithHeadings = currentKind === KIND_MARKDOWN && found.length > 0;
 
-    if (sidebarLabel) sidebarLabel.textContent = isMarkdownWithHeadings ? 'Contents' : 'Document';
-    if (sidebarCaption) sidebarCaption.textContent = isMarkdownWithHeadings ? 'Markdown outline' : 'Document details';
+    sidebarLabel.textContent = isMarkdownWithHeadings ? 'Contents' : 'Document';
+    sidebarCaption.textContent = isMarkdownWithHeadings ? 'Markdown outline' : 'Document details';
 
-    if (tocVisible) {
-        if (tocSidebar) tocSidebar.classList.add('show');
-        if (tocOpenBtn) tocOpenBtn.hidden = true;
-    } else {
-        if (tocSidebar) tocSidebar.classList.remove('show');
-        if (tocOpenBtn) tocOpenBtn.hidden = false;
-    }
     updateViewMenuState();
-    // When the Files tab is active its labels override the outline's.
-    updateSidebarTabs();
+    // The Files and Search tabs put their own labels over these.
+    workspace.updateTabs();
 
     if (!isMarkdownWithHeadings) {
         return;
     }
 
-    headings.forEach((heading, i) => {
+    found.forEach((heading, i) => {
         const level = parseInt(heading.tagName[1], 10);
         const link = document.createElement('a');
         link.className = 'toc-link';
@@ -816,13 +333,11 @@ function buildTOC() {
 }
 
 /**
- * Scroll .content-wrapper so the heading sits near the top, but never past
- * scrollHeight - clientHeight. `scrollIntoView({block:'start'})` was
- * over-scrolling in Wry/WebKit for short trailing sections, leaving a large
- * empty region below the last visible content.
+ * Scroll .content-wrapper so the heading sits near the top. Clamped by hand:
+ * scrollIntoView({block:'start'}) scrolls past the end in WebKit when the last
+ * section is short.
  */
 function scrollContentToHeading(heading) {
-    if (!contentEl || !heading) return;
     const wrapRect = contentEl.getBoundingClientRect();
     const headRect = heading.getBoundingClientRect();
     const desired = headRect.top - wrapRect.top + contentEl.scrollTop - 8;
@@ -835,16 +350,13 @@ function updateActiveTOCLink() {
     const tocNav = document.getElementById('toc-nav');
     if (!tocNav || !tocNav.children.length) return;
 
-    const headings = document.querySelectorAll('#markdown-content h1, #markdown-content h2, #markdown-content h3, #markdown-content h4, #markdown-content h5, #markdown-content h6');
-    if (!headings.length) return;
-
-    const wrapper = document.querySelector('.content-wrapper');
-    if (!wrapper) return;
-    const wrapperTop = wrapper.getBoundingClientRect().top;
+    const found = headings();
+    if (!found.length) return;
+    const wrapperTop = contentEl.getBoundingClientRect().top;
 
     let activeIndex = 0;
-    for (let i = 0; i < headings.length; i++) {
-        const rect = headings[i].getBoundingClientRect();
+    for (let i = 0; i < found.length; i++) {
+        const rect = found[i].getBoundingClientRect();
         if (rect.top - wrapperTop <= 8) {
             activeIndex = i;
         } else {
@@ -871,39 +383,32 @@ function updateActiveTOCLink() {
 }
 
 function toggleTOC() {
-    const sidebar = document.getElementById('toc-sidebar');
-    const tocOpenBtn = document.getElementById('toc-open-btn');
-    if (currentFilePath && sidebar) {
-        sidebar.classList.toggle('show');
-        tocVisible = sidebar.classList.contains('show');
-    } else {
-        tocVisible = !tocVisible;
-    }
-    if (tocOpenBtn) tocOpenBtn.hidden = tocVisible;
-    savePreference('toc_visible', tocVisible);
+    tocVisible = !tocVisible;
+    applySidebarVisibility();
+    savePreference(invoke, 'toc_visible', tocVisible);
     updateViewMenuState();
 }
 
-// Opens can overlap when one file is slow to load: only the newest may touch
-// the window. openingPath is the file it is loading, null once shown.
-let openSequence = 0;
-let openingPath = null;
+// Loads can overlap when a file is slow to read: only the newest may touch the
+// window.
+let loadSequence = 0;
+let opening = null; // the open under way, { path }
 // Registrations go out one at a time, so the last one Rust sees is the newest.
 let trackingQueue = Promise.resolve();
 
+/** Show `filePath` in this window; without one, ask for a file. */
 async function openFile(filePath) {
     if (!filePath) {
         filePath = await invoke('open_file_dialog');
         if (!filePath) return;
     }
 
-    const sequence = ++openSequence;
-    const superseded = () => sequence !== openSequence;
-    openingPath = filePath;
+    const sequence = ++loadSequence;
+    const open = { path: filePath };
+    opening = open;
     try {
-        // Register in-window opens (welcome recents, dialog, workspace tree)
-        // before rendering: open_tracked_file grants recents access and keeps
-        // window registry / session / recents tracking correct for this window.
+        // Before rendering: this also grants access to a file opened from the
+        // recents.
         if (filePath !== lastTrackedPath) {
             lastTrackedPath = filePath;
             trackingQueue = trackingQueue
@@ -911,190 +416,117 @@ async function openFile(filePath) {
                 .catch((e) => console.error('Failed to register file open:', e));
         }
         await trackingQueue;
-        if (superseded()) return;
+        if (opening !== open) return;
+        await load(filePath, sequence);
+        if (opening !== open) return;
+        await showWindow();
+        await startFileWatcher();
+    } catch (err) {
+        console.error('Failed to open file:', err);
+    } finally {
+        if (opening === open) opening = null;
+    }
+}
 
-        const kind = kindFromPath(filePath) || KIND_MARKDOWN;
-        const sameFile = currentFilePath === filePath;
-
-        // Preserve scroll anchor if reloading same file
-        let anchor = null;
-        if (kind !== KIND_PDF && sameFile && contentEl) {
-            anchor = scrollSync.top();
-        }
-        let html;
-        let usedPdf = false;
-        if (kind === KIND_PDF) {
-            try {
-                const b64 = await invoke('read_file_bytes_b64', { path: filePath });
-                if (superseded()) return;
-                const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
-                const blob = new Blob([bytes], { type: 'application/pdf' });
-                if (currentPdfUrl) {
-                    try { URL.revokeObjectURL(currentPdfUrl); } catch {}
-                    currentPdfUrl = null;
-                }
-                // Three CSP rules allow blob: for this: object-src for the embed,
-                // connect-src for the macOS viewer, which fetches the file in parts,
-                // and frame-src for the Windows one, which opens it as a frame.
-                const url = URL.createObjectURL(blob);
-                currentPdfUrl = url;
-                html = `<embed class="pdf-embed" src="${url}" type="application/pdf" />`;
-                usedPdf = true;
-            } catch (e) {
-                console.error('Failed to load PDF:', e);
-                const msg = typeof e === 'string' ? e : (e && e.message) ? e.message : 'Failed to open PDF';
-                html = `<div class="markdown-body"><pre style="color: var(--danger, #c00); white-space: pre-wrap;">${escapeHtml(String(msg))}</pre></div>`;
-            }
-        } else {
-            try {
-                html = await invoke('render_file_to_html', { path: filePath });
-            } catch (e) {
-                console.error('Failed to render file:', e);
-                const msg = typeof e === 'string' ? e : (e && e.message) ? e.message : 'Failed to render file';
-                html = `<div class="markdown-body"><pre style="color: var(--danger, #c00); white-space: pre-wrap;">${escapeHtml(String(msg))}</pre></div>`;
-            }
-        }
-        if (superseded()) return;
-
-        currentKind = kind;
-        currentFilePath = filePath;
-        // A full swap (file/kind switches drive sidebar visibility and labels)
-        // or a changed heading outline rebuilds the table of contents inside
-        // the patcher.
-        let fullSwap = true;
-        if (usedPdf) {
-            // PDFs keep the simple full swap; nothing in them is patchable.
-            previewPatcher.swap(html);
-        } else {
-            // Patch only the changed top-level blocks; math/mermaid re-render
-            // inside the patch, scoped to inserted nodes.
-            fullSwap = previewPatcher.patch(html, { outlineOnFull: true }).full;
-        }
-        // Toggle PDF layout mode
-        if (usedPdf) {
-            document.body.classList.add('pdf-mode');
-        } else {
-            document.body.classList.remove('pdf-mode');
-        }
-        // Ensure link interception remains active after content swap (non-PDF only)
-        if (!usedPdf) attachLinkInterceptor();
-        // Update edit button availability based on file writability
-        currentWritable = await updateEditButtonState();
-        if (superseded()) return;
-        updateFindButtonState();
-        updateExportButtonState();
-        updateTreeActiveFile();
-        if (!sameFile) {
-            // Another document starts at its top, not where the last one was.
-            if (contentEl) scrollSync.programmatic(() => { contentEl.scrollTop = 0; });
-        } else if (fullSwap) {
-            // Restore scroll position only after a full swap; patches leave the
-            // scroll untouched and the percent-based anchor would jolt it.
-            scrollSync.scrollTo(anchor);
-        }
-
-        // Show the window only if it's not yet visible (first load)
+/** Show the file as it is on disk now. `byUser`: the user asked, so images are
+ *  read again too, and the file is watched anew in case its folder was gone for
+ *  a while. A reload after every save does neither. */
+async function refreshFile({ byUser = false } = {}) {
+    if (!currentFilePath) return;
+    // Another file is on its way in; reloading this one would replace it.
+    if (!opening || opening.path === currentFilePath) {
         try {
-            const visible = await appWindow.isVisible();
-            if (!visible) {
-                await invoke('show_window', { windowLabel: appWindow.label });
+            await load(currentFilePath, ++loadSequence);
+            if (byUser) {
+                await loadLocalImages(previewContainer, { again: true });
+                await startFileWatcher();
             }
         } catch (err) {
-            console.error('Failed to show window:', err);
+            console.error('Failed to reload file:', err);
         }
-        
-        // Start file watching
-        await startFileWatcher();
-        
+    }
+    document.getElementById('refresh-indicator').classList.remove('show');
+}
+
+/** Read and render `filePath` into the window, unless a newer load began. */
+async function load(filePath, sequence) {
+    const superseded = () => sequence !== loadSequence;
+    const kind = kindFromPath(filePath) || KIND_MARKDOWN;
+    const isPdf = kind === KIND_PDF;
+    const sameFile = currentFilePath === filePath;
+    const anchor = sameFile && !isPdf ? scrollSync.top() : null;
+
+    let html;
+    let pdfUrl = null;
+    try {
+        if (isPdf) {
+            const b64 = await invoke('read_file_bytes_b64', { path: filePath });
+            if (superseded()) return;
+            pdfUrl = showablePdf(b64);
+            html = `<embed class="pdf-embed" src="${pdfUrl}" type="application/pdf" />`;
+        } else {
+            html = await invoke('render_file_to_html', { path: filePath });
+        }
     } catch (err) {
-        console.error('[DEBUG] Failed to open file:', err);
-    } finally {
-        if (!superseded()) openingPath = null;
+        console.error('Failed to load file:', err);
+        html = errorPage(err);
+    }
+    if (superseded()) return;
+
+    currentKind = kind;
+    currentFilePath = filePath;
+    let fullSwap = true;
+    if (pdfUrl) previewPatcher.swap(html);
+    else fullSwap = previewPatcher.patch(html, { outlineOnFull: true }).full;
+    document.body.classList.toggle('pdf-mode', !!pdfUrl);
+
+    await updateEditButtonState();
+    if (superseded()) return;
+    updateFindButtonState();
+    updateExportButtonState();
+    workspace.markCurrentFile();
+    if (!sameFile) {
+        // Another document starts at its top, not where the last one was.
+        scrollSync.programmatic(() => { contentEl.scrollTop = 0; });
+    } else if (fullSwap) {
+        // Restore scroll position only after a full swap; patches leave the
+        // scroll untouched and the percent-based anchor would jolt it.
+        scrollSync.scrollTo(anchor);
     }
 }
 
-function getPreAndMetrics() {
-    // Return cached metrics if available and DOM hasn't changed
-    if (cachedPreMetrics && cachedPreMetrics.pre && cachedPreMetrics.pre.isConnected) {
-        return cachedPreMetrics;
-    }
-
-    let pre = null;
-    if (currentKind === KIND_JSON || currentKind === KIND_YAML) {
-        pre = document.querySelector('#markdown-content .highlight pre');
-    } else if (currentKind === KIND_TXT) {
-        pre = document.querySelector('#markdown-content pre.plain-text');
-    }
-    if (!pre) {
-        cachedPreMetrics = null;
-        return null;
-    }
-    const cs = window.getComputedStyle(pre);
-    let lh = parsePx(cs.lineHeight);
-    if (!lh) {
-        lh = LINE_HEIGHT_FALLBACK_MULTIPLIER * parsePx(cs.fontSize || '16');
-    }
-    // The first line's top within the scrolled content
-    const preTop = pre.getBoundingClientRect().top + parseFloat(cs.paddingTop)
-        - contentEl.getBoundingClientRect().top + contentEl.scrollTop;
-    const lines = currentKind === KIND_TXT
-        ? wrappedLines(pre, lh)
-        // Highlighted source never wraps: every line is one row.
-        : { topOf: (line) => (line - 1) * lh, at: (offset) => Math.floor(offset / lh) + 1 };
-    cachedPreMetrics = { pre, lines, preTop };
-    return cachedPreMetrics;
+/** A URL for the PDF in `b64`, in place of the last one. Three CSP rules allow
+ *  blob: for this: object-src for the embed, connect-src for the macOS viewer,
+ *  which fetches the file in parts, and frame-src for the Windows one, which
+ *  opens it as a frame. */
+function showablePdf(b64) {
+    const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+    releasePdf();
+    currentPdfUrl = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+    return currentPdfUrl;
 }
 
-/**
- * Line positions in a text file, whose long lines wrap to several rows.
- * topOf(line) and at(offset) are measured from the first line's top.
- */
-function wrappedLines(pre, lineHeight) {
-    // Where each line starts: a text node (find highlights split them) and an
-    // offset into it.
-    const starts = [];
-    const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
-    let lineOpen = false;
-    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-        const text = node.nodeValue;
-        for (let from = 0; from < text.length;) {
-            if (!lineOpen) starts.push([node, from]);
-            const end = text.indexOf('\n', from);
-            lineOpen = end === -1;
-            from = lineOpen ? text.length : end + 1;
+function releasePdf() {
+    if (currentPdfUrl) URL.revokeObjectURL(currentPdfUrl);
+    currentPdfUrl = null;
+}
+
+function errorPage(err) {
+    const pre = document.createElement('pre');
+    pre.style.cssText = 'color: var(--danger, #c00); white-space: pre-wrap;';
+    pre.textContent = String(err?.message || err);
+    return `<div class="markdown-body">${pre.outerHTML}</div>`;
+}
+
+/** Viewer windows are created hidden; show this one now that it has content. */
+async function showWindow() {
+    try {
+        if (!(await appWindow.isVisible())) {
+            await invoke('show_window', { windowLabel: appWindow.label });
         }
+    } catch (err) {
+        console.error('Failed to show window:', err);
     }
-    const range = document.createRange();
-    const rowTop = (i) => {
-        const [node, offset] = starts[i];
-        range.setStart(node, offset);
-        range.setEnd(node, offset + 1);
-        const rect = range.getBoundingClientRect();
-        return rect.height ? rect.top : null;
-    };
-    // An empty line may have no box of its own; it is one row above the next.
-    const absoluteTop = (i) => {
-        for (let next = i; next < starts.length; next++) {
-            const top = rowTop(next);
-            if (top !== null) return top - (next - i) * lineHeight;
-        }
-        return pre.getBoundingClientRect().bottom;
-    };
-    const topOf = (line) => {
-        const i = Math.min(Math.max(1, line), starts.length) - 1;
-        return i <= 0 ? 0 : absoluteTop(i) - absoluteTop(0);
-    };
-    const at = (offset) => {
-        let low = 1;
-        let high = Math.max(1, starts.length);
-        while (low < high) {
-            const mid = Math.ceil((low + high) / 2);
-            if (topOf(mid) <= offset + 0.5) low = mid;
-            else high = mid - 1;
-        }
-        return low;
-    };
-    return { topOf, at };
 }
 
 const scrollSync = createScrollSync({
@@ -1102,20 +534,12 @@ const scrollSync = createScrollSync({
         label: appWindow.label,
         filePath: () => currentFilePath,
         kind: () => (currentKind === KIND_PDF ? null : currentKind),
-        topLine() {
-            const m = getPreAndMetrics();
-            if (!m) return null;
-            return m.lines.at(Math.max(0, contentEl.scrollTop - m.preTop));
-        },
+        topLine: linePositions.topLine,
         topPercent() {
             const maxScroll = Math.max(1, contentEl.scrollHeight - contentEl.clientHeight);
             return Math.max(0, Math.min(1, contentEl.scrollTop / maxScroll));
         },
-        scrollToLine(line) {
-            const m = getPreAndMetrics();
-            if (!m) return false;
-            contentEl.scrollTop = m.preTop + m.lines.topOf(Math.max(1, line));
-        },
+        scrollToLine: linePositions.scrollTo,
         scrollToPercent(percent) {
             const scrollableHeight = contentEl.scrollHeight - contentEl.clientHeight;
             if (scrollableHeight <= 0) return false;
@@ -1127,22 +551,6 @@ const scrollSync = createScrollSync({
     listen,
     clock: window,
 });
-
-/** Show the file as it is on disk now. Images are only read again when the
- *  user asks: this also runs on every save. */
-async function refreshFile({ reloadImages = false } = {}) {
-    if (!currentFilePath) return;
-    // Another file is on its way in; reloading this one would replace it.
-    if (!openingPath || openingPath === currentFilePath) {
-        await openFile(currentFilePath);
-        if (reloadImages) await loadLocalImages(previewContainer, { again: true });
-    }
-    // Clear the refresh indicator
-    document.getElementById('refresh-indicator').classList.remove('show');
-}
-
-// Make refreshFile available globally for editor to call
-window.refreshFile = refreshFile;
 
 // --- On-type preview from editor buffers ---
 let bufferRenderBusy = false;
@@ -1186,9 +594,7 @@ function toggleThemeMenu() {
 
 async function openEditor() {
     if (!currentFilePath) return;
-    // Block if file type isn't editable
     if (!isEditableType(currentFilePath)) return;
-    // Block if file is not writable
     try {
         const writable = await invoke('is_writable', { path: currentFilePath });
         if (!writable) return;
@@ -1199,7 +605,6 @@ async function openEditor() {
     try {
         await invoke('open_editor_window', { 
             filePath: currentFilePath,
-            previewWindow: appWindow.label,
             position: scrollSync.top()
         });
     } catch (err) {
@@ -1267,33 +672,30 @@ async function createNewMarkdownFile() {
 
 async function updateEditButtonState() {
     const editBtn = document.getElementById('edit-btn');
-    if (!editBtn) return null;
+    if (!editBtn) return;
     if (!currentFilePath) {
         editBtn.setAttribute('disabled', 'true');
         editBtn.title = 'Open a file to edit';
-        return null;
+        return;
     }
-    // Disable for non-editable types
     if (!isEditableType(currentFilePath)) {
         editBtn.setAttribute('disabled', 'true');
         editBtn.title = 'This file type is view-only';
-        return false;
+        return;
     }
     try {
         const writable = await invoke('is_writable', { path: currentFilePath });
         if (writable) {
             editBtn.removeAttribute('disabled');
-            editBtn.title = platformShortcuts('Edit (Ctrl+E)');
+            editBtn.title = withKeys('Edit', 'use-selection-or-edit');
         } else {
             editBtn.setAttribute('disabled', 'true');
             editBtn.title = 'This file is write-protected';
         }
-        return writable;
     } catch (e) {
         // On error, be conservative and disable
         editBtn.setAttribute('disabled', 'true');
         editBtn.title = 'Unable to verify edit permission';
-        return null;
     }
 }
 
@@ -1320,12 +722,10 @@ function setupEventListeners() {
     // Toolbar buttons
     document.getElementById('open-btn').addEventListener('click', () => openFile());
     document.getElementById('new-btn').addEventListener('click', createNewMarkdownFile);
-    document.getElementById('refresh-btn').addEventListener('click', () => refreshFile({ reloadImages: true }));
+    document.getElementById('refresh-btn').addEventListener('click', () => refreshFile({ byUser: true }));
     document.getElementById('theme-btn').addEventListener('click', toggleThemeMenu);
-    const fontSizeDecreaseBtn = document.getElementById('font-size-decrease-btn');
-    const fontSizeIncreaseBtn = document.getElementById('font-size-increase-btn');
-    if (fontSizeDecreaseBtn) fontSizeDecreaseBtn.addEventListener('click', () => changeFontSize(-1));
-    if (fontSizeIncreaseBtn) fontSizeIncreaseBtn.addEventListener('click', () => changeFontSize(1));
+    document.getElementById('font-size-decrease-btn').addEventListener('click', () => appearance.changeFontSize(-1));
+    document.getElementById('font-size-increase-btn').addEventListener('click', () => appearance.changeFontSize(1));
     const railToggleBtn = document.getElementById('rail-toggle-option');
     if (railToggleBtn) railToggleBtn.addEventListener('click', toggleTOC);
     document.getElementById('edit-btn').addEventListener('click', openEditor);
@@ -1335,16 +735,9 @@ function setupEventListeners() {
     const welcomeOpenBtn = document.getElementById('welcome-open-btn');
     if (welcomeOpenBtn) welcomeOpenBtn.addEventListener('click', () => document.getElementById('open-btn').click());
     const welcomeFolderBtn = document.getElementById('welcome-folder-btn');
-    if (welcomeFolderBtn) welcomeFolderBtn.addEventListener('click', openFolder);
+    if (welcomeFolderBtn) welcomeFolderBtn.addEventListener('click', workspace.openFolder);
     const welcomeNewBtn = document.getElementById('welcome-new-btn');
     if (welcomeNewBtn) welcomeNewBtn.addEventListener('click', () => document.getElementById('new-btn').click());
-    const filesTabBtn = document.getElementById('sidebar-tab-files');
-    if (filesTabBtn) filesTabBtn.addEventListener('click', () => setSidebarTab('files'));
-    const searchTabBtn = document.getElementById('sidebar-tab-search');
-    if (searchTabBtn) searchTabBtn.addEventListener('click', () => setSidebarTab('search'));
-    const outlineTabBtn = document.getElementById('sidebar-tab-outline');
-    if (outlineTabBtn) outlineTabBtn.addEventListener('click', () => setSidebarTab('outline'));
-    initSearchPanel();
     const tocCloseBtn = document.getElementById('toc-close-btn');
     if (tocCloseBtn) tocCloseBtn.addEventListener('click', toggleTOC);
     const tocOpenBtn = document.getElementById('toc-open-btn');
@@ -1352,7 +745,7 @@ function setupEventListeners() {
     // Theme menu
     document.querySelectorAll('.theme-option').forEach(btn => {
         btn.addEventListener('click', (e) => {
-            appearance.set('theme', e.target.dataset.theme);
+            appearance.set('theme', e.target.dataset.themeChoice);
             toggleThemeMenu();
         });
     });
@@ -1394,13 +787,13 @@ const hasTextFile = () => !!currentFilePath && currentKind !== KIND_PDF;
 const commands = createCommands([
     { id: 'open',        keys: 'Mod+O',       menu: EVENT_MENU_OPEN,        label: 'Open File…',          action: () => openFileSmart() },
     { id: 'open-dialog',                                                    label: 'Open File (Dialog)…', action: () => openFile() },
-    { id: 'open-folder', keys: 'Mod+Shift+O', menu: EVENT_MENU_OPEN_FOLDER, label: 'Open Folder…',        action: () => openFolder() },
+    { id: 'open-folder', keys: 'Mod+Shift+O', menu: EVENT_MENU_OPEN_FOLDER, label: 'Open Folder…',        action: () => workspace.openFolder() },
     { id: 'new',         keys: 'Mod+N',                                     label: 'New File…',           action: () => createNewMarkdownFile() },
     { id: 'new-window',  keys: 'Mod+Shift+N',                               label: 'New Window',
       action: () => invoke('create_new_window_command').catch(err => console.error('Failed to create new window:', err)) },
-    { id: 'ws-search',   keys: 'Mod+Shift+F', label: 'Search in Workspace…', listed: () => !!workspaceFolder, action: () => openWorkspaceSearch() },
-    { id: 'close-folder',                     label: 'Close Folder',      available: () => !!workspaceFolder, action: () => closeFolder() },
-    { id: 'refresh',     keys: 'Mod+R',       label: 'Refresh',              listed: () => !!currentFilePath, action: () => refreshFile({ reloadImages: true }) },
+    { id: 'ws-search',   keys: 'Mod+Shift+F', label: 'Search in Workspace…', listed: () => !!workspace.folder, action: () => workspace.openSearch() },
+    { id: 'close-folder',                     label: 'Close Folder',      available: () => !!workspace.folder, action: () => workspace.closeFolder() },
+    { id: 'refresh',     keys: 'Mod+R',       label: 'Refresh',              listed: () => !!currentFilePath, action: () => refreshFile({ byUser: true }) },
     { id: 'toggle-sidebar',                   label: 'Toggle Sidebar',                                        action: () => toggleTOC() },
     { id: 'find',        keys: 'Mod+F',       menu: EVENT_MENU_FIND,      label: 'Find…',
       available: notPdf, listed: hasTextFile, action: () => findBar.open() },
@@ -1416,11 +809,7 @@ const commands = createCommands([
       action: () => invoke('print_current_window').catch(err => console.error('Print failed:', err)) },
     { id: 'custom-css',    label: 'Edit Custom CSS…',    action: () => invoke('open_custom_css').catch(console.error) },
     { id: 'reload-css',    label: 'Reload Custom CSS',   action: () => ensureCustomCss() },
-    { id: 'theme-light',   label: 'Theme: Light',        action: () => appearance.set('theme', 'light') },
-    { id: 'theme-dark',    label: 'Theme: Dark',         action: () => appearance.set('theme', 'dark') },
-    { id: 'theme-drac',    label: 'Theme: Drac',         action: () => appearance.set('theme', 'drac') },
-    { id: 'font-size-inc', label: 'Text Size: Increase', action: () => changeFontSize(1) },
-    { id: 'font-size-dec', label: 'Text Size: Decrease', action: () => changeFontSize(-1) },
+    ...appearance.commands,
     { id: 'close',       keys: 'Mod+W',       menu: EVENT_MENU_CLOSE, label: 'Close Window', action: () => appWindow.close() },
     // Not in the palette.
     { id: 'replace',     keys: 'Mod+Alt+F',   menu: EVENT_MENU_FIND_REPLACE, action: () => findBar.openReplace() },
@@ -1428,18 +817,10 @@ const commands = createCommands([
     { id: 'use-selection', menu: EVENT_MENU_FIND_USE_SELECTION, action: () => findBar.useSelection() },
     { id: 'theme-menu',  keys: 'Mod+T',       action: () => toggleThemeMenu() },
     { id: 'select-all',  keys: 'Mod+A',       action: () => selectAllDocument() },
-    { id: 'palette',     keys: 'Mod+K Mod+P', menu: EVENT_MENU_COMMAND_PALETTE, action: () => openPalette() },
+    { id: 'palette',     keys: 'Mod+K Mod+P', menu: EVENT_MENU_COMMAND_PALETTE, action: () => commandPalette.open() },
 ], { mac: IS_MAC, hasFocus: () => document.hasFocus() });
 
-function ensureCommandPalette() {
-    if (commandPalette) return commandPalette;
-    commandPalette = createCommandPalette(document.body, commands.paletteActions);
-    return commandPalette;
-}
-
-function openPalette() {
-    ensureCommandPalette().open();
-}
+const commandPalette = createCommandPalette(commands.paletteActions);
 
 function selectAllDocument() {
     // Scope Select All to the rendered document; avoid dragging welcome buttons
@@ -1505,11 +886,10 @@ async function openRelativeLink(href) {
 }
 
 /**
- * Swap relative image sources (<img src>, <picture> <source srcset>) for data:
- * URIs read through Rust (the webview origin can't reach the filesystem; CSP
- * allows data: images). Scoped to inserted nodes, concurrent across images,
- * keyed to the doc path so a mid-flight file switch can't paint stale images.
- * With `again`, images already swapped in are read from disk once more.
+ * Swap relative image sources (<img src>, <picture> <source srcset>) in
+ * `scope` for data: URIs read through Rust: the webview cannot reach the
+ * filesystem, and the CSP allows data: images. With `again`, images already
+ * swapped in are read from disk once more.
  */
 async function loadLocalImages(scope, { again = false } = {}) {
     if (!currentFilePath || currentKind === KIND_PDF) return;
@@ -1552,7 +932,7 @@ async function loadLocalImages(scope, { again = false } = {}) {
 
 function attachLinkInterceptor() {
     const container = document.getElementById('markdown-content');
-    if (!container || container.__linksBound) return;
+    if (!container) return;
     container.addEventListener('click', async (e) => {
         const a = e.target && e.target.closest ? e.target.closest('a') : null;
         if (!a) return;
@@ -1583,13 +963,10 @@ function attachLinkInterceptor() {
             await openRelativeLink(href);
         }
     });
-    container.__linksBound = true;
 }
 
-// Preserve HTML formatting when the user copies from the rendered preview.
-// Without this, WebKit and WebView2 still copy plain text + HTML via the
-// native path, but native Cmd+C on some WebView2 surfaces degrades to text
-// only. Attaching a copy handler guarantees rich copy on both platforms.
+// WebView2 can copy the preview as plain text only, so the HTML is put on the
+// clipboard here.
 function attachRichCopyHandler() {
     document.addEventListener('copy', (e) => {
         const sel = window.getSelection();
@@ -1644,15 +1021,12 @@ async function stopFileWatcher() {
     }
 }
 
-// Window size persistence handled in Rust with debounce.
-
-
 // Initialize app
 window.addEventListener('DOMContentLoaded', async () => {
   let filePath = null;
   try {
 
-        localizeShortcutLabels(document);
+        showShortcuts(document, commands.hint);
         setupEventListeners();
         attachLinkInterceptor();
         attachRichCopyHandler();
@@ -1660,13 +1034,11 @@ window.addEventListener('DOMContentLoaded', async () => {
         tocVisible = prefs?.toc_visible !== false;
         updateViewMenuState();
         await ensureCustomCss();
-        await initWorkspace();
+        await workspace.start();
         // Initial button states
-        currentWritable = await updateEditButtonState();
+        await updateEditButtonState();
         updateFindButtonState();
         updateExportButtonState();
-        // Cache content wrapper and attach scroll sync listener
-        contentEl = document.querySelector('.content-wrapper');
         attachPreviewScrollSync();
 
         // Render recent files in the welcome card
@@ -1676,11 +1048,7 @@ window.addEventListener('DOMContentLoaded', async () => {
                 if (focused) {
                     fetchRecents();
                     ensureCustomCss();
-                    // Pick up externally created/removed files (no recursive
-                    // watcher in v1; focus refresh matches the recents pattern).
-                    if (workspaceFolder && workspaceTabActive === 'files') {
-                        refreshFileTree();
-                    }
+                    workspace.focused();
                 }
             });
         } catch (err) {
@@ -1705,21 +1073,12 @@ window.addEventListener('DOMContentLoaded', async () => {
             renderBufferToPreview(p.file_path, p.kind, p.content);
         });
 
-        // Refresh once when this file's editor window closes, so the preview
-        // shows the final saved state and the Edit button re-checks writability.
-        // Both the editor's JS (onCloseRequested) and Rust (CloseRequested
-        // handler) broadcast for the same close; collapse the pair.
-        let lastEditorClosedAt = 0;
-        await listen(EVENT_EDITOR_WINDOW_CLOSED, async (event) => {
-            const p = event.payload || {};
-            if (!currentFilePath || p.file_path !== currentFilePath) return;
-            const now = Date.now();
-            if (now - lastEditorClosedAt < 500) return;
-            lastEditorClosedAt = now;
-            await refreshFile();
+        // This file's editor is gone, with its last text saved or given up.
+        await listen(EVENT_EDITOR_WINDOW_CLOSED, (event) => {
+            if (currentFilePath && event.payload === currentFilePath) refreshFile();
         });
 
-        await listen(EVENT_WORKSPACE_CHANGED, (event) => showWorkspaceFolder(event.payload));
+        await listen(EVENT_WORKSPACE_CHANGED, (event) => workspace.showFolder(event.payload));
 
         // An editor showing this file asks for an export (it has just saved).
         await listen(EVENT_EXPORT_REQUESTED, async (event) => {
@@ -1752,185 +1111,39 @@ window.addEventListener('DOMContentLoaded', async () => {
     // No-file (welcome / blank) windows are created hidden like document
     // windows; show once the card is ready so the startup gate can veto it.
     // Runs outside the try so a mid-init exception still surfaces the window.
-    if (!filePath) {
-        try {
-            const visible = await appWindow.isVisible();
-            if (!visible) {
-                await invoke('show_window', { windowLabel: appWindow.label });
-            }
-        } catch (err) {
-            console.error('Failed to show window:', err);
-        }
-    }
+    if (!filePath) await showWindow();
 });
 
 // Clean up on window close
 window.addEventListener('beforeunload', () => {
     stopFileWatcher();
-    if (currentPdfUrl) {
-        try { URL.revokeObjectURL(currentPdfUrl); } catch {}
-        currentPdfUrl = null;
-    }
-    document.body.classList.remove('pdf-mode');
+    releasePdf();
 });
 
 // Send scroll position changes to editor (or other listeners)
 function attachPreviewScrollSync() {
-    if (!contentEl) return;
     contentEl.addEventListener('scroll', () => {
-        // Update active TOC link on scroll
         if (tocScrollDebounce) clearTimeout(tocScrollDebounce);
         tocScrollDebounce = setTimeout(updateActiveTOCLink, 50);
         scrollSync.onScroll();
     });
 }
 
-// --- Find bar (preview): matches are wrapped in highlight spans ---
-// Matches are looked for in the text as it reads, so one may run through
-// several elements (`hello **world**`) and then has several spans.
-let findSpans = []; // per match, the spans that cover it
-let currentFindIndex = -1;
-// What the last search ran on, its line breaks intact, for the text around
-// each match.
-let findText = '';
-let findMatches = [];
-
-// Elements that do not interrupt the text around them. Anything else (a
-// paragraph, a table cell, a list item) starts a new stretch of text.
-const INLINE_TAGS = new Set(['A', 'ABBR', 'B', 'BDI', 'BDO', 'CITE', 'CODE', 'DEL', 'DFN', 'EM', 'I', 'INS',
-    'KBD', 'MARK', 'Q', 'S', 'SAMP', 'SMALL', 'SPAN', 'STRIKE', 'STRONG', 'SUB', 'SUP', 'TIME', 'TT', 'U', 'VAR']);
-
-/** The document's visible text, and the text nodes it came from. */
-function collectFindText() {
-    const segments = []; // { node, start }: node's text begins at text[start]
-    let text = '';
-    let source = ''; // the same characters, with the source's line breaks
-    let lastBlock = null;
-    const walker = document.createTreeWalker(previewContainer, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
-        acceptNode(node) {
-            if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
-            // Diagrams, and the hidden MathML copy of rendered math.
-            if (node.matches('script, style, svg, .katex-mathml')) return NodeFilter.FILTER_REJECT;
-            return node.tagName === 'BR' ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
-        },
-    });
-    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-        if (node.nodeType !== Node.TEXT_NODE) {
-            text += '\n';
-            source += '\n';
-            continue;
-        }
-        let block = node.parentElement;
-        while (block !== previewContainer && INLINE_TAGS.has(block.tagName)) block = block.parentElement;
-        if (block !== lastBlock) {
-            text += '\n';
-            source += '\n';
-        }
-        lastBlock = block;
-        segments.push({ node, start: text.length });
-        // Outside <pre>, a line break in the source reads as a space.
-        text += block.closest('pre') ? node.nodeValue : node.nodeValue.replace(/\s/g, ' ');
-        source += node.nodeValue;
-    }
-    return { text, source, segments };
-}
-
-function highlightFindMatches(query, { matchCase, wholeWord, keepPosition }) {
-    const keptIndex = currentFindIndex;
-    clearFindHighlights();
-    currentFindIndex = -1;
-
-    const regex = buildFindRegex(query, { matchCase, wholeWord });
-    if (!regex) return 0;
-
-    const { text, source, segments } = collectFindText();
-    const matches = collectFindMatches(text, regex);
-    findText = source;
-    findMatches = matches;
-    findSpans = matches.map(() => []);
-
-    let first = 0; // the first match that may reach into this segment
-    for (const { node, start } of segments) {
-        const value = node.nodeValue;
-        const end = start + value.length;
-        while (first < matches.length && matches[first].end <= start) first++;
-        if (first === matches.length) break;
-        if (matches[first].start >= end) continue;
-        const frag = document.createDocumentFragment();
-        let cursor = 0;
-        for (let i = first; i < matches.length && matches[i].start < end; i++) {
-            const from = Math.max(0, matches[i].start - start);
-            const to = Math.min(value.length, matches[i].end - start);
-            if (from > cursor) frag.append(value.slice(cursor, from));
-            const span = document.createElement('span');
-            span.className = 'find-match';
-            span.textContent = value.slice(from, to);
-            frag.append(span);
-            findSpans[i].push(span);
-            cursor = to;
-        }
-        if (cursor < value.length) frag.append(value.slice(cursor));
-        node.replaceWith(frag);
-    }
-    if (matches.length) cachedPreMetrics = null; // it holds text nodes just replaced
-
-    if (findSpans.length > 0) {
-        currentFindIndex = keepPosition ? Math.min(Math.max(keptIndex, 0), findSpans.length - 1) : 0;
-        setActiveFindSpan(!keepPosition);
-    }
-    return findSpans.length;
-}
-
-/** The text before and after each match, for matchForSearchHit. */
-function findContexts() {
-    const REACH = 200;
-    return findMatches.map(({ start, end }) => ({
-        before: findText.slice(Math.max(0, start - REACH), start),
-        after: findText.slice(end, end + REACH),
-    }));
-}
-
-function setActiveFindSpan(scroll) {
-    findSpans.forEach((spans, i) => {
-        for (const span of spans) span.classList.toggle('active', i === currentFindIndex);
-    });
-    const span = findSpans[currentFindIndex]?.[0];
-    if (!span || !scroll) return;
-    scrollSync.programmatic(() => span.scrollIntoView({ behavior: 'smooth', block: 'center' }));
-}
-
-function clearFindHighlights() {
-    findMatches = [];
-    if (findSpans.length === 0) return;
-    const parents = new Set();
-    for (const span of findSpans.flat()) {
-        const parent = span.parentNode;
-        if (!parent) continue;
-        parent.replaceChild(document.createTextNode(span.textContent), span);
-        parents.add(parent);
-    }
-    for (const p of parents) p.normalize();
-    findSpans = [];
-    cachedPreMetrics = null;
-}
+// --- Find bar ---
+const previewFind = createPreviewFind({
+    container: previewContainer,
+    programmatic: scrollSync.programmatic,
+    onTextNodesReplaced: linePositions.invalidate,
+});
 
 const findBar = createFindBar({
     document,
     parent: document.getElementById('find-bar-slot'),
     adapter: {
         available: () => !!currentFilePath && currentKind !== KIND_PDF,
-        search: highlightFindMatches,
-        step(direction) {
-            if (direction !== 0) {
-                currentFindIndex = nextFindIndex(currentFindIndex, findSpans.length, direction);
-                setActiveFindSpan(true);
-            }
-            return currentFindIndex;
-        },
-        clear() {
-            clearFindHighlights();
-            currentFindIndex = -1;
-        },
+        search: previewFind.search,
+        step: previewFind.step,
+        clear: previewFind.clear,
         selectionText: () => window.getSelection().toString(),
         jumpToSelection: true,
     },

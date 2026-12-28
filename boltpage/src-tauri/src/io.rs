@@ -3,71 +3,40 @@ use lru::LruCache;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use tauri::{AppHandle, Manager};
-use url::Url;
+use tauri::{AppHandle, Emitter, Manager};
 
+use crate::constants::EVENT_FILE_CHANGED;
+use crate::paths::pathbuf_to_string;
 use crate::AppState;
 
-// --- Path helpers ---
+/// Ask where to save a file. `filters` are names with their extensions; the
+/// first extension completes a name typed without one.
+pub(crate) async fn pick_save_path(
+    app: &AppHandle,
+    filters: &'static [(&str, &[&str])],
+) -> Result<Option<PathBuf>, String> {
+    use tauri_plugin_dialog::DialogExt;
 
-fn file_url_to_path(s: &str) -> Option<PathBuf> {
-    let url = Url::parse(s).ok()?;
-    if url.scheme() == "file" {
-        url.to_file_path().ok()
-    } else {
-        None
+    let app = app.clone();
+    let picked = off_main_thread(move || {
+        let dialog = filters
+            .iter()
+            .fold(app.dialog().file(), |dialog, (name, extensions)| {
+                dialog.add_filter(*name, extensions)
+            });
+        Ok(dialog.blocking_save_file())
+    })
+    .await?;
+    let Some(picked) = picked else {
+        return Ok(None);
+    };
+    let mut path = picked
+        .into_path()
+        .map_err(|e| format!("Failed to resolve path: {e}"))?;
+    if path.extension().is_none() {
+        path.set_extension(filters[0].1[0]);
     }
-}
-
-pub(crate) fn resolve_file_path(input: &str) -> Option<PathBuf> {
-    match std::env::current_dir() {
-        Ok(cwd) => Some(resolve_file_path_in(input, &cwd)),
-        Err(_) => file_url_to_path(input)
-            .or_else(|| Some(PathBuf::from(input)).filter(|path| path.is_absolute())),
-    }
-}
-
-/// `input`, a path or file URL, made absolute against `cwd`.
-pub(crate) fn resolve_file_path_in(input: &str, cwd: &Path) -> PathBuf {
-    // Joining an absolute path replaces `cwd`.
-    file_url_to_path(input).unwrap_or_else(|| cwd.join(input))
-}
-
-pub(crate) fn pathbuf_to_string(path: &Path) -> String {
-    path.to_string_lossy().to_string()
-}
-
-/// Record `path` at the head of the recent-files list (most-recent first),
-/// deduplicated and capped at MAX_RECENT_FILES. One locked prefs update, so
-/// concurrent file-open events cannot lose entries.
-pub(crate) async fn push_to_recents(app: &AppHandle, path: &str) -> Result<(), String> {
-    let canonical = fs::canonicalize(path)
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|_| path.to_string());
-
-    crate::prefs::update(app, |map| crate::prefs::push_recent(map, &canonical)).await?;
-
-    // Keep the File > Open Recent submenu current with every recents mutation.
-    let _ = crate::menu::rebuild_app_menu(app);
-
-    Ok(())
-}
-
-/// Register a file opened *inside an existing window* (welcome-card recents,
-/// the open dialog, the workspace tree), so in-window switches stay tracked
-/// like window creation.
-#[tauri::command]
-pub(crate) async fn open_tracked_file(
-    app: AppHandle,
-    window: tauri::Window,
-    path: String,
-) -> Result<(), String> {
-    crate::window::apply_transition(
-        &app,
-        window.label(),
-        crate::window::Transition::Switch(&path),
-    )
-    .await
+    Ok(Some(path))
 }
 
 /// Resolve a relative link clicked in the preview and grant access to the
@@ -81,7 +50,7 @@ pub(crate) fn resolve_doc_link(
 ) -> Result<String, String> {
     let grants = &app.state::<AppState>().grants;
     let canonical =
-        grants.authorize_relative(&base, &href, crate::workspace::WORKSPACE_EXTENSIONS)?;
+        grants.authorize_relative(&base, &href, &crate::workspace::WORKSPACE_EXTENSIONS)?;
     let canonical_str = pathbuf_to_string(&canonical);
     grants.grant_path(&canonical_str);
     Ok(canonical_str)
@@ -151,93 +120,10 @@ pub(crate) async fn load_doc_asset(
     base: String,
     src: String,
 ) -> Result<DocAsset, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    off_main_thread(move || {
         doc_asset_payload(&app, &base, &src).map(|(mime, data_b64)| DocAsset { mime, data_b64 })
     })
     .await
-    .map_err(|e| format!("Join error: {e}"))?
-}
-
-/// Replace relative `<img src>` and `<source srcset>` values with data: URIs
-/// produced by `resolve` (src → (mime, base64)); tags whose asset can't be
-/// resolved are left untouched. Split from the AppHandle so the string
-/// mechanics are testable.
-fn embed_images_with<F>(html: &str, resolve: F) -> String
-where
-    F: Fn(&str) -> Option<(String, String)>,
-{
-    const TAGS: [(&str, &str); 2] = [("<img", "src=\""), ("<source", "srcset=\"")];
-
-    let mut out = String::with_capacity(html.len());
-    let mut rest = html;
-    while let Some((i, attribute)) = TAGS
-        .iter()
-        .filter_map(|(tag, attribute)| rest.find(tag).map(|i| (i, *attribute)))
-        .min()
-    {
-        out.push_str(&rest[..i]);
-        let tag_rest = &rest[i..];
-        let end = tag_rest.find('>').map(|e| e + 1).unwrap_or(tag_rest.len());
-        out.push_str(&embed_attribute_with(&tag_rest[..end], attribute, &resolve));
-        rest = &tag_rest[end..];
-    }
-    out.push_str(rest);
-    out
-}
-
-fn embed_attribute_with<F>(tag: &str, attribute: &str, resolve: &F) -> String
-where
-    F: Fn(&str) -> Option<(String, String)>,
-{
-    let Some(s) = tag.find(attribute) else {
-        return tag.to_string();
-    };
-    let val_start = s + attribute.len();
-    let Some(rel_end) = tag[val_start..].find('"') else {
-        return tag.to_string();
-    };
-    let val = &tag[val_start..val_start + rel_end];
-    let lower = val.to_ascii_lowercase();
-    if lower.starts_with("data:")
-        || lower.starts_with("http:")
-        || lower.starts_with("https:")
-        || lower.starts_with("blob:")
-    {
-        return tag.to_string();
-    }
-    // Ammonia escaped the attribute; `&` is the only escape that survives in
-    // a sanitized path value (quotes and angle brackets can't appear).
-    let src = val.replace("&amp;", "&");
-    match resolve(&src) {
-        Some((mime, b64)) => format!(
-            "{}data:{mime};base64,{b64}{}",
-            &tag[..val_start],
-            &tag[val_start + rel_end..]
-        ),
-        None => tag.to_string(),
-    }
-}
-
-/// Replace relative `<img src>` values in exported HTML with data: URIs so
-/// the exported file is self-contained.
-fn embed_local_images(app: &AppHandle, html: &str, base: &str) -> String {
-    embed_images_with(html, |src| doc_asset_payload(app, base, src).ok())
-}
-
-// --- File system utils ---
-
-pub(crate) fn paths_match(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    match (fs::canonicalize(a), fs::canonicalize(b)) {
-        (Ok(a_canon), Ok(b_canon)) => a_canon == b_canon,
-        _ => false,
-    }
-}
-
-pub(crate) fn event_targets_file(paths: &[PathBuf], target: &Path) -> bool {
-    paths.iter().any(|candidate| paths_match(candidate, target))
 }
 
 // --- Cache ---
@@ -249,10 +135,7 @@ pub(crate) struct CacheKey {
     pub mtime_secs: u64,
 }
 
-pub(crate) fn remove_cache_entries_for_path(
-    cache: &mut LruCache<CacheKey, String>,
-    file_path: &str,
-) {
+fn remove_cache_entries_for_path(cache: &mut LruCache<CacheKey, String>, file_path: &str) {
     let keys_to_remove: Vec<CacheKey> = cache
         .iter()
         .filter(|(k, _)| k.path == file_path)
@@ -261,13 +144,6 @@ pub(crate) fn remove_cache_entries_for_path(
 
     for key in keys_to_remove {
         cache.pop(&key);
-    }
-}
-
-pub(crate) fn invalidate_cache_for_path_sync(app: &AppHandle, file_path: &str) {
-    if let Some(state) = app.try_state::<AppState>() {
-        let mut cache = state.html_cache.blocking_write();
-        remove_cache_entries_for_path(&mut cache, file_path);
     }
 }
 
@@ -401,9 +277,6 @@ fn atomic_write_file(path: &Path, content: &str) -> Result<(), String> {
 
 // --- Tauri commands: file I/O ---
 
-// Commands that touch whole files or documents work on a blocking thread, so a
-// large file or a slow disk does not freeze every window.
-
 /// Held while a save writes. A file with several hard links is written in
 /// place, and a read halfway through would return part of the text.
 static SAVING: std::sync::RwLock<()> = std::sync::RwLock::new(());
@@ -413,7 +286,9 @@ fn read_text(path: &Path) -> Result<String, String> {
     fs::read_to_string(path).map_err(|e| format!("Failed to read file: {e}"))
 }
 
-async fn off_main_thread<T: Send + 'static>(
+/// Run `work` on a blocking thread, so a large file or a slow disk does not
+/// freeze every window.
+pub(crate) async fn off_main_thread<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     tauri::async_runtime::spawn_blocking(work)
@@ -454,6 +329,8 @@ pub(crate) async fn write_file(
     })
     .await?;
     invalidate_cache_for_path(&app, &path).await;
+    // At once, where the watcher takes a moment and may miss a network volume.
+    let _ = app.emit(EVENT_FILE_CHANGED, &path);
     Ok(())
 }
 
@@ -496,21 +373,17 @@ pub(crate) async fn render_file_to_html(app: AppHandle, path: String) -> Result<
     let kind = markrust_core::Kind::from_extension(ext)
         .ok_or_else(|| format!("Unsupported file extension: .{}", ext.to_lowercase()))?;
 
-    let (size, mtime_secs, raw_content) =
-        tauri::async_runtime::spawn_blocking(move || -> Result<(u64, u64, String), String> {
-            let meta = fs::metadata(&read_path).map_err(|e| format!("Failed to stat file: {e}"))?;
-            let size = meta.len();
-            let mtime_secs = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let content = read_text(&read_path)?;
-            Ok((size, mtime_secs, content))
-        })
-        .await
-        .map_err(|e| format!("Join error: {e}"))??;
+    let (size, mtime_secs, raw_content) = off_main_thread(move || {
+        let meta = fs::metadata(&read_path).map_err(|e| format!("Failed to stat file: {e}"))?;
+        let mtime_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        Ok((meta.len(), mtime_secs, read_text(&read_path)?))
+    })
+    .await?;
 
     let key = CacheKey {
         path: path.clone(),
@@ -525,10 +398,7 @@ pub(crate) async fn render_file_to_html(app: AppHandle, path: String) -> Result<
         }
     }
 
-    let html =
-        tauri::async_runtime::spawn_blocking(move || markrust_core::render(kind, &raw_content))
-            .await
-            .map_err(|e| format!("Join error: {e}"))??;
+    let html = off_main_thread(move || markrust_core::render(kind, &raw_content)).await?;
 
     if let Some(state) = app.try_state::<AppState>() {
         let mut cache = state.html_cache.write().await;
@@ -559,9 +429,7 @@ fn sniff_image_ext(bytes: &[u8]) -> Option<&'static str> {
 }
 
 /// Save a clipboard image next to the document (`assets/img-<uuid8>.<ext>`)
-/// and return the relative path to insert into the markdown. Unlike
-/// write_file, creating a new file is the point here; the target is confined
-/// to the document's own assets/ subfolder.
+/// and return the relative path to insert into the markdown.
 #[tauri::command]
 pub(crate) async fn save_clipboard_image(
     app: AppHandle,
@@ -594,7 +462,7 @@ pub(crate) async fn save_clipboard_image(
         .parent()
         .ok_or_else(|| "Document has no parent directory".to_string())?
         .to_path_buf();
-    tauri::async_runtime::spawn_blocking(move || {
+    off_main_thread(move || {
         let assets = parent.join("assets");
         fs::create_dir_all(&assets).map_err(|e| format!("Failed to create assets folder: {e}"))?;
         // A few attempts in case of a uuid-prefix collision; create_new never
@@ -620,350 +488,6 @@ pub(crate) async fn save_clipboard_image(
         Err("Failed to allocate an image filename".to_string())
     })
     .await
-    .map_err(|e| format!("Join error: {e}"))?
-}
-
-// --- Custom preview CSS ---
-
-const CUSTOM_CSS_FILE: &str = "custom.css";
-const CUSTOM_CSS_TEMPLATE: &str = "/* BoltPage custom preview CSS.\n\
-   Loaded after the theme styles in every preview window and included in\n\
-   HTML export. Scope rules to one theme with [data-theme=\"dark\"] /\n\
-   [data-theme=\"drac\"] selectors, or write bare selectors for all themes.\n\
-   Reloaded whenever a preview window regains focus. */\n";
-
-fn custom_css_path(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|e| format!("Failed to resolve config dir: {e}"))?;
-    Ok(dir.join(CUSTOM_CSS_FILE))
-}
-
-/// The user's custom stylesheet; empty when none has been written yet.
-#[tauri::command]
-pub(crate) fn get_custom_css(app: AppHandle) -> Result<String, String> {
-    let path = custom_css_path(&app)?;
-    match fs::read_to_string(&path) {
-        Ok(css) => Ok(css),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(e) => Err(format!("Failed to read custom CSS: {e}")),
-    }
-}
-
-/// Create the custom stylesheet from a commented template if missing, then
-/// open it in the system's default editor.
-#[tauri::command]
-pub(crate) fn open_custom_css(app: AppHandle) -> Result<(), String> {
-    use tauri_plugin_opener::OpenerExt;
-
-    let path = custom_css_path(&app)?;
-    if !path.exists() {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("Failed to create config dir: {e}"))?;
-        }
-        fs::write(&path, CUSTOM_CSS_TEMPLATE)
-            .map_err(|e| format!("Failed to create custom CSS: {e}"))?;
-    }
-    app.opener()
-        .open_path(path.to_string_lossy(), None::<&str>)
-        .map_err(|e| format!("Failed to open custom CSS: {e}"))
-}
-
-// --- Tauri commands: export ---
-
-/// Math or a diagram the preview has rendered: which of the two (the last
-/// class of its element), the source as written in the document, and the
-/// markup to show in its place.
-#[derive(Debug, serde::Deserialize)]
-pub(crate) struct RenderedBlock {
-    pub kind: String,
-    pub source: String,
-    pub html: String,
-}
-
-/// Replace the math and Mermaid sources in a rendered fragment with their
-/// rendered form. Those renderers are JavaScript, so the preview supplies the
-/// results; a block it has not rendered keeps its source.
-fn insert_rendered_blocks(fragment: &str, rendered: &[RenderedBlock]) -> String {
-    use std::collections::HashMap;
-
-    // The HTML parser may drop or rewrite newlines on the way through the
-    // preview, so sources are compared without regard to blank runs.
-    fn key(source: &str) -> String {
-        source.split_whitespace().collect::<Vec<_>>().join(" ")
-    }
-    let by_source: HashMap<(&str, String), &str> = rendered
-        .iter()
-        .map(|block| {
-            (
-                (block.kind.as_str(), key(&block.source)),
-                block.html.as_str(),
-            )
-        })
-        .collect();
-
-    let mut out = String::with_capacity(fragment.len());
-    let mut rest = fragment;
-    while let Some((i, kind, open, close)) = [
-        (
-            "math-inline",
-            r#"<span class="math math-inline">"#,
-            "</span>",
-        ),
-        (
-            "math-display",
-            r#"<div class="math math-display">"#,
-            "</div>",
-        ),
-        ("mermaid", r#"<pre class="mermaid">"#, "</pre>"),
-    ]
-    .into_iter()
-    .filter_map(|(kind, open, close)| rest.find(open).map(|i| (i, kind, open, close)))
-    .min()
-    {
-        let start = i + open.len();
-        out.push_str(&rest[..start]);
-        rest = &rest[start..];
-        let end = rest.find(close).unwrap_or(rest.len());
-        let source = markrust_core::unescape_html(&rest[..end]);
-        out.push_str(
-            by_source
-                .get(&(kind, key(&source)))
-                .unwrap_or(&&rest[..end]),
-        );
-        rest = &rest[end..];
-    }
-    out.push_str(rest);
-    out
-}
-
-async fn export_html_inner(
-    app: &AppHandle,
-    path: &str,
-    theme: &str,
-    document_font_stack: Option<&str>,
-    rendered: Vec<RenderedBlock>,
-) -> Result<String, String> {
-    let fragment = render_file_to_html(app.clone(), path.to_string()).await?;
-    let fragment = insert_rendered_blocks(&fragment, &rendered);
-    // Inline relative images so the exported file stands alone.
-    let fragment = {
-        let app = app.clone();
-        let base = path.to_string();
-        tauri::async_runtime::spawn_blocking(move || embed_local_images(&app, &fragment, &base))
-            .await
-            .map_err(|e| format!("Join error: {e}"))?
-    };
-    let syntax_css = markrust_core::get_syntax_theme_css(theme).unwrap_or_default();
-    let base_css = include_str!("../../src/styles.css");
-
-    let data_theme = match theme {
-        "dark" => r#" data-theme="dark""#,
-        "drac" => r#" data-theme="drac""#,
-        _ => "",
-    };
-
-    let title = markrust_core::escape_html(
-        Path::new(path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("Exported Document"),
-    );
-    // Syntax colours follow the theme on screen and are dark-on-white on paper.
-    let print_syntax_css = markrust_core::get_syntax_theme_css("light").unwrap_or_default();
-
-    let font_override = document_font_stack
-        .map(|stack| format!("<style>:root{{--document-font-family:{stack};}}</style>"))
-        .unwrap_or_default();
-
-    // User stylesheet last, mirroring the preview's cascade order.
-    let custom_css = get_custom_css(app.clone()).unwrap_or_default();
-    let custom_block = if custom_css.trim().is_empty() {
-        String::new()
-    } else {
-        format!("<style>\n{custom_css}\n</style>")
-    };
-
-    Ok(format!(
-        r#"<!DOCTYPE html>
-<html lang="en"{data_theme}>
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>{title}</title>
-<style>
-{base_css}
-</style>
-<style>
-@media screen {{
-{syntax_css}
-}}
-@media print {{
-{print_syntax_css}
-}}
-/* The app scrolls a pane inside a fixed window; a page scrolls itself. */
-html, body {{ height: auto; overflow: visible; background: var(--content-bg); }}
-.content-wrapper {{ overflow: visible; }}
-</style>
-{font_override}
-{custom_block}
-</head>
-<body>
-<div class="content-wrapper">
-<div class="markdown-body">
-{fragment}
-</div>
-</div>
-</body>
-</html>"#
-    ))
-}
-
-#[tauri::command]
-pub(crate) async fn save_html_export(
-    app: AppHandle,
-    path: String,
-    theme: String,
-    document_font_stack: Option<String>,
-    rendered: Vec<RenderedBlock>,
-) -> Result<Option<String>, String> {
-    use tauri_plugin_dialog::DialogExt;
-
-    app.state::<AppState>().grants.authorize(&path)?;
-
-    let html = export_html_inner(
-        &app,
-        &path,
-        &theme,
-        document_font_stack.as_deref(),
-        rendered,
-    )
-    .await?;
-
-    let app_clone = app.clone();
-    let selection = tauri::async_runtime::spawn_blocking(move || {
-        app_clone
-            .dialog()
-            .file()
-            .add_filter("HTML", &["html"])
-            .blocking_save_file()
-    })
-    .await
-    .map_err(|e| format!("Join error: {e}"))?;
-
-    let Some(selection) = selection else {
-        return Ok(None);
-    };
-
-    let mut save_path = selection
-        .into_path()
-        .map_err(|e| format!("Failed to resolve path: {e}"))?;
-
-    if save_path.extension().is_none() {
-        save_path.set_extension("html");
-    }
-
-    tauri::async_runtime::spawn_blocking(move || {
-        fs::write(&save_path, html).map_err(|e| format!("Failed to write HTML: {e}"))
-    })
-    .await
-    .map_err(|e| format!("Join error: {e}"))??;
-
-    Ok(Some("ok".to_string()))
-}
-
-// --- Tauri commands: dialogs ---
-
-#[tauri::command]
-pub(crate) async fn open_file_dialog(app: AppHandle) -> Result<Option<String>, String> {
-    use tauri_plugin_dialog::DialogExt;
-
-    let app_clone = app.clone();
-    let file_path = tauri::async_runtime::spawn_blocking(move || {
-        app_clone
-            .dialog()
-            .file()
-            .add_filter("Supported", crate::workspace::WORKSPACE_EXTENSIONS)
-            .add_filter("Markdown", &["md", "markdown", "mdown", "mkd", "mkdn"])
-            .add_filter("JSON", &["json"])
-            .add_filter("YAML", &["yaml", "yml"])
-            .add_filter("Text", &["txt"])
-            .add_filter("PDF", &["pdf"])
-            .blocking_pick_file()
-    })
-    .await
-    .map_err(|e| format!("Join error: {e}"))?;
-
-    if let Some(ref p) = file_path {
-        let path_str = p.to_string();
-        app.state::<AppState>().grants.grant_path(&path_str);
-        if let Err(e) = push_to_recents(&app, &path_str).await {
-            eprintln!("Failed to push recents (open_file_dialog): {e}");
-        }
-    }
-
-    Ok(file_path.map(|p| p.to_string()))
-}
-
-/// Pick a file and open it in a viewer window of its own (Open from an editor
-/// window, which has no preview to show it in). The path comes from the
-/// dialog, not from the webview, so opening it grants it.
-#[tauri::command]
-pub(crate) async fn open_file_in_new_window(app: AppHandle) -> Result<(), String> {
-    let Some(path) = open_file_dialog(app.clone()).await? else {
-        return Ok(());
-    };
-    crate::window::create_window_with_file(&app, Some(PathBuf::from(path)), false)
-        .await
-        .map(|_| ())
-        .map_err(|e| format!("Failed to open window: {e}"))
-}
-
-#[tauri::command]
-pub(crate) async fn create_new_markdown_file(app: AppHandle) -> Result<Option<String>, String> {
-    use tauri_plugin_dialog::DialogExt;
-
-    let app_clone = app.clone();
-    let selection = tauri::async_runtime::spawn_blocking(move || {
-        app_clone
-            .dialog()
-            .file()
-            .add_filter("Markdown", &["md", "markdown"])
-            .add_filter("All Files", &["*"])
-            .blocking_save_file()
-    })
-    .await
-    .map_err(|e| format!("Join error: {e}"))?;
-
-    let Some(selection) = selection else {
-        return Ok(None);
-    };
-
-    let mut path = selection
-        .into_path()
-        .map_err(|e| format!("Failed to resolve path: {e}"))?;
-
-    if path.extension().is_none() {
-        path.set_extension("md");
-    }
-
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Failed to create directories: {e}"))?;
-    }
-
-    fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&path)
-        .map_err(|e| format!("Failed to create file: {e}"))?;
-
-    let window_label = crate::window::create_window_with_file(&app, Some(path), false)
-        .await
-        .map_err(|e| format!("Failed to open window: {e}"))?;
-
-    Ok(Some(window_label))
 }
 
 // --- Tests ---
@@ -1008,108 +532,6 @@ mod tests {
         assert!(cache.get(&key_a1).is_none());
         assert!(cache.get(&key_a2).is_none());
         assert_eq!(cache.get(&key_b).cloned(), Some("other".to_string()));
-    }
-
-    #[test]
-    fn embed_images_with_rewrites_only_resolvable_relative_srcs() {
-        let resolve = |src: &str| -> Option<(String, String)> {
-            if src.starts_with("http") || src.starts_with("data:") {
-                panic!("resolver must not be called for absolute/data srcs: {src}");
-            }
-            if src == "ok.png" || src == "a&b.png" {
-                Some(("image/png".to_string(), "QUJD".to_string()))
-            } else {
-                None
-            }
-        };
-
-        // Resolvable src → data URI; alt and the rest of the tag preserved.
-        let out = embed_images_with(r#"<p>x</p><img src="ok.png" alt="a"><p>y</p>"#, resolve);
-        assert_eq!(
-            out,
-            r#"<p>x</p><img src="data:image/png;base64,QUJD" alt="a"><p>y</p>"#
-        );
-
-        // Unresolvable src → untouched. Multiple imgs handled independently.
-        let out = embed_images_with(r#"<img src="ok.png"><img src="missing.png">"#, resolve);
-        assert!(out.contains("data:image/png;base64,QUJD"), "got: {out}");
-        assert!(out.contains(r#"<img src="missing.png">"#), "got: {out}");
-
-        // http/data srcs skipped without consulting the resolver (it panics).
-        let out = embed_images_with(
-            r#"<img src="https://x/y.png"><img src="data:image/png;base64,zz">"#,
-            resolve,
-        );
-        assert!(out.contains("https://x/y.png"), "got: {out}");
-
-        // Ammonia's &amp; escape is undone before the resolver sees the path.
-        let out = embed_images_with(r#"<img src="a&amp;b.png">"#, resolve);
-        assert!(out.contains("data:image/png"), "got: {out}");
-
-        // No src, truncated tag, or no imgs at all: passthrough, no panic.
-        assert_eq!(
-            embed_images_with("<img alt=\"x\">", resolve),
-            "<img alt=\"x\">"
-        );
-        assert_eq!(embed_images_with("<img src=\"q", resolve), "<img src=\"q");
-        assert_eq!(
-            embed_images_with("plain <b>html</b>", resolve),
-            "plain <b>html</b>"
-        );
-    }
-
-    #[test]
-    fn embed_images_with_handles_picture_sources() {
-        let resolve =
-            |src: &str| (src == "dark.png").then(|| ("image/png".to_string(), "QUJD".to_string()));
-        assert_eq!(
-            embed_images_with(
-                r#"<source media="x" srcset="dark.png"><source srcset="a.png 1x, b.png 2x"><img src="l.png">"#,
-                resolve
-            ),
-            r#"<source media="x" srcset="data:image/png;base64,QUJD"><source srcset="a.png 1x, b.png 2x"><img src="l.png">"#
-        );
-    }
-
-    #[test]
-    fn rendered_blocks_replace_their_source() {
-        let block = |kind: &str, source: &str, html: &str| RenderedBlock {
-            kind: kind.to_string(),
-            source: source.to_string(),
-            html: html.to_string(),
-        };
-        let fragment = "<p><span class=\"math math-inline\">a &lt; b</span> x \
-             <span class=\"math math-inline\">unseen</span></p>\
-             <pre class=\"mermaid\">\ngraph TD;\nA--&gt;B\n</pre>";
-        assert_eq!(
-            insert_rendered_blocks(
-                fragment,
-                &[
-                    block("math-inline", "a < b", "<math>1</math>"),
-                    block("math-display", "a < b", "<math>2</math>"),
-                    block("mermaid", "graph TD;\nA-->B\n", "<svg></svg>"),
-                ]
-            ),
-            "<p><span class=\"math math-inline\"><math>1</math></span> x \
-             <span class=\"math math-inline\">unseen</span></p>\
-             <pre class=\"mermaid\"><svg></svg></pre>"
-        );
-        assert_eq!(insert_rendered_blocks(fragment, &[]), fragment);
-    }
-
-    #[test]
-    fn relative_arguments_resolve_against_the_callers_folder() {
-        let cwd = env::temp_dir();
-        let absolute = cwd.join("b.md");
-        assert_eq!(resolve_file_path_in("a.md", &cwd), cwd.join("a.md"));
-        assert_eq!(
-            resolve_file_path_in(absolute.to_str().unwrap(), Path::new("elsewhere")),
-            absolute
-        );
-        assert_eq!(
-            resolve_file_path_in(Url::from_file_path(&absolute).unwrap().as_str(), &cwd),
-            absolute
-        );
     }
 
     #[test]

@@ -9,6 +9,7 @@
 //     } });                                     //       documentFont, editorFont
 //     const prefs = await appearance.start();   // raw get_preferences, or null
 //     appearance.set('theme', 'dark');          // a change made in this window
+//     appearance.changeFontSize(1);
 //     appearance.get('fontSize');
 //
 // An effect is everything the window does to show a value (DOM, menu state,
@@ -34,7 +35,7 @@ function normalizeDensity(v) {
 }
 
 // key: field in the stored preferences. broadcast: the Rust command and its
-// arguments (src-tauri/src/menu.rs broadcast_*).
+// arguments (src-tauri/src/broadcast.rs).
 const PREFS = {
     theme: {
         key: 'theme',
@@ -71,6 +72,12 @@ const EVENTS = [
     [EVENT_TOOLBAR_DENSITY_CHANGED, (p) => ({ toolbarDensity: p })],
     [EVENT_FONT_FAMILY_CHANGED, (p) => ({ documentFont: p?.document, editorFont: p?.editor })],
 ];
+
+/** Save one preference; a failure is only logged. `invoke` is Tauri's. */
+export function savePreference(invoke, key, value) {
+    return invoke('save_preference_key', { key, value })
+        .catch(err => console.error(`Failed to save ${key} preference:`, err));
+}
 
 export function createAppearance({ invoke, listen, effects }) {
     const values = {};
@@ -117,12 +124,22 @@ export function createAppearance({ invoke, listen, effects }) {
         const pref = PREFS[name];
         const next = values[name];
         return Promise.all([
-            invoke('save_preference_key', { key: pref.key, value: next })
-                .catch(err => console.error(`Failed to save ${pref.key} preference:`, err)),
+            savePreference(invoke, pref.key, next),
             invoke(...pref.broadcast(next))
                 .catch(err => console.error(`Failed to broadcast ${pref.key} change:`, err)),
         ]);
     }
 
-    return { start, get: (name) => values[name], set };
+    const changeFontSize = (delta) => set('fontSize', values.fontSize + delta);
+
+    // The commands every window has for these prefs (see commands.js).
+    const commands = [
+        { id: 'theme-light',   label: 'Theme: Light',        action: () => set('theme', 'light') },
+        { id: 'theme-dark',    label: 'Theme: Dark',         action: () => set('theme', 'dark') },
+        { id: 'theme-drac',    label: 'Theme: Drac',         action: () => set('theme', 'drac') },
+        { id: 'font-size-inc', label: 'Text Size: Increase', action: () => changeFontSize(1) },
+        { id: 'font-size-dec', label: 'Text Size: Decrease', action: () => changeFontSize(-1) },
+    ];
+
+    return { start, get: (name) => values[name], set, changeFontSize, commands };
 }

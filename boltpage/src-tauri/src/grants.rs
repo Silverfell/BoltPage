@@ -1,15 +1,16 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use url::Url;
 
+use crate::paths::canonical_or_raw;
+
 const DENIED: &str = "Access denied: path not authorized";
 
-/// The paths file I/O commands may touch: files the user explicitly opened
-/// (file dialog, CLI, macOS Launch Services, recents/menu) and user-picked
-/// workspace folders. Prevents a compromised webview from reading / writing
-/// arbitrary files. Per-process; nothing here is persisted.
+/// The paths file I/O commands may touch: files the user opened and workspace
+/// folders the user picked. Keeps a compromised webview from reading or writing
+/// anything else. Per-process; nothing here is persisted.
 #[derive(Default)]
 pub(crate) struct Grants {
     /// Canonical path strings, or the raw string for a file that did not
@@ -17,14 +18,15 @@ pub(crate) struct Grants {
     /// Uses std::sync::RwLock (not tokio) so sync commands can read it.
     paths: RwLock<HashSet<String>>,
 
-    /// Canonicalized workspace folders; any canonicalizable path under one of
-    /// these is allowed (folder picks are user intent).
-    dirs: RwLock<HashSet<PathBuf>>,
+    /// Workspace folders: the path each was granted under, and its canonical
+    /// path. Any canonicalizable path under the latter is allowed (folder picks
+    /// are user intent).
+    dirs: RwLock<HashMap<PathBuf, PathBuf>>,
 }
 
 impl Grants {
     /// Verify that `path` is covered by a grant and return the canonical path
-    /// to read or write. Callers use the returned path, not `path`, for I/O.
+    /// to read or write.
     pub(crate) fn authorize(&self, path: &str) -> Result<PathBuf, String> {
         match fs::canonicalize(path) {
             Ok(canonical) => {
@@ -64,7 +66,7 @@ impl Grants {
                 .dirs
                 .read()
                 .expect("grants dirs lock poisoned")
-                .iter()
+                .values()
                 .any(|dir| canonical.starts_with(dir))
     }
 
@@ -123,16 +125,12 @@ impl Grants {
         Ok(canonical)
     }
 
-    /// Grant a single file. Stored canonical, or as the raw string when the
-    /// file does not exist yet (see authorize_not_yet_existing).
+    /// Grant a single file.
     pub(crate) fn grant_path(&self, path: &str) {
-        let key = fs::canonicalize(path)
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|_| path.to_string());
         self.paths
             .write()
             .expect("grants paths lock poisoned")
-            .insert(key);
+            .insert(canonical_or_raw(path));
     }
 
     /// Grant a user-picked folder: any canonicalizable path under it passes
@@ -148,27 +146,21 @@ impl Grants {
         if !canonical.is_dir() {
             return Err("Not a directory".to_string());
         }
-        let old = old.and_then(|dir| fs::canonicalize(dir).ok());
         let mut dirs = self.dirs.write().expect("grants dirs lock poisoned");
         if let Some(old) = old {
-            dirs.remove(&old);
+            dirs.remove(Path::new(old));
         }
-        dirs.insert(canonical);
+        dirs.insert(PathBuf::from(new), canonical);
         Ok(())
     }
 
-    /// Revoke a previously granted folder (e.g. when the user closes the
-    /// workspace), so backend commands stop passing its prefix check.
-    /// Best-effort: a non-canonicalizable path matches nothing in the set and
-    /// is a no-op.
+    /// Revoke the folder granted as `dir`, which may be gone from the disk by
+    /// now (deleted, unmounted) and come back later.
     pub(crate) fn revoke_dir(&self, dir: &str) {
-        let Ok(canonical) = fs::canonicalize(dir) else {
-            return;
-        };
         self.dirs
             .write()
             .expect("grants dirs lock poisoned")
-            .remove(&canonical);
+            .remove(Path::new(dir));
     }
 }
 
@@ -217,6 +209,31 @@ mod tests {
 
         fs::remove_dir_all(old).unwrap();
         fs::remove_dir_all(new).unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_found_still_loses_its_grant() {
+        let parent = unique_temp_dir();
+        let [folder, away, next] = ["folder", "away", "next"].map(|name| parent.join(name));
+        fs::create_dir(&folder).unwrap();
+        fs::create_dir(&next).unwrap();
+        let doc = folder.join("doc.md");
+        fs::write(&doc, "x").unwrap();
+        let grants = Grants::default();
+
+        grants.grant_dir(&s(&folder)).unwrap();
+        fs::rename(&folder, &away).unwrap();
+        grants.revoke_dir(&s(&folder));
+        fs::rename(&away, &folder).unwrap();
+        assert!(grants.authorize(&s(&doc)).is_err());
+
+        grants.grant_dir(&s(&folder)).unwrap();
+        fs::rename(&folder, &away).unwrap();
+        grants.replace_dir(Some(&s(&folder)), &s(&next)).unwrap();
+        fs::rename(&away, &folder).unwrap();
+        assert!(grants.authorize(&s(&doc)).is_err());
+
+        fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]

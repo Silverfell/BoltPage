@@ -5,7 +5,6 @@ cask "boltpage" do
   desc "Fast, lightweight Markdown viewer and editor"
   homepage "https://github.com/Silverfell/BoltPage"
 
-  # Update these URLs with your GitHub releases or hosting location
   on_arm do
     url "https://github.com/Silverfell/BoltPage/releases/download/v#{version}/BoltPage-#{version}-arm64.dmg"
     sha256 "a93e82d47d525c48354ee9e5f0030dde62240f6991737c7b1755738ca04fc053"
@@ -18,18 +17,11 @@ cask "boltpage" do
 
   auto_updates false
 
-  # No `depends_on macos:` minimum: Homebrew disabled that cask stanza ("no
-  # replacement"). The app enforces its 10.13 floor (tauri.conf.json
-  # bundle.macOS.minimumSystemVersion) at runtime instead.
+  # No `depends_on macos:`: Homebrew rejects a minimum as old as the app's 10.13
+  # (tauri.conf.json bundle.macOS.minimumSystemVersion).
   app "BoltPage.app"
 
   binary "#{appdir}/BoltPage.app/Contents/MacOS/BoltPage", target: "boltpage"
-
-  # If you host releases on GitHub, uncomment this livecheck
-  # livecheck do
-  #   url :url
-  #   strategy :github_latest
-  # end
 
   zap trash: [
     "~/Library/Application Support/BoltPage",

@@ -1,320 +1,17 @@
 :root {
-  color-scheme: light;
-  /* === Semantic tokens (HIG-aligned, mirror of viewer) === */
-  --content-bg: #ffffff;
-  --titlebar-bg: rgba(246, 246, 246, 0.92);
-  --toolbar-bg: rgba(246, 246, 246, 0.96);
-  --sidebar-bg: rgba(243, 243, 244, 0.85);
-  --separator: rgba(0, 0, 0, 0.08);
-  --separator-strong: rgba(0, 0, 0, 0.14);
-  --text-primary: #1d1d1f;
-  --text-muted: #6e6e73;
-  --text-tertiary: #8e8e93;
-  --accent: #0066cc;
-  --accent-tint: rgba(0, 102, 204, 0.10);
-  --hover: rgba(0, 0, 0, 0.05);
-  --selected: rgba(0, 102, 204, 0.12);
-  --selection-bg: rgba(0, 102, 204, 0.28);
-  --caret: #0066cc;
-  --kbd-bg: #f2f2f4;
-  --kbd-border: rgba(0, 0, 0, 0.12);
-
-  /* === Legacy aliases preserved for pre-existing rules === */
-  --surface-app: #f6f6f7;
-  --surface-panel: var(--sidebar-bg);
-  --surface-panel-raised: var(--content-bg);
-  --surface-overlay: var(--toolbar-bg);
-  --bg-color: var(--content-bg);
-  --text-color: var(--text-primary);
-  --text-secondary: var(--text-muted);
-  --border-color: var(--separator-strong);
-  --toolbar-border: var(--separator);
-  --button-hover-bg: var(--hover);
-  --accent-primary: var(--accent);
-  --accent-primary-soft: var(--accent-tint);
-  --accent-success: #197a4b;
-  --accent-success-soft: rgba(25, 122, 75, 0.14);
-  --accent-warning: #b8590a;
-  --accent-warning-soft: rgba(184, 89, 10, 0.16);
-  --danger: #c0392b;
-  --app-shadow: none;
-  --overlay-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
-
   --editor-font-size: 14px;
   --editor-gutter-font-size: 13px;
-
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", "Segoe UI", system-ui, sans-serif;
   font-size: 14px;
-  line-height: 1.5;
-  color: var(--text-primary);
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-}
-
-/* On screen only: paper gets the light values above. */
-@media screen {
-  [data-theme="dark"] {
-    color-scheme: dark;
-    --content-bg: #1c1c1e;
-    --titlebar-bg: rgba(40, 40, 42, 0.92);
-    --toolbar-bg: rgba(40, 40, 42, 0.96);
-    --sidebar-bg: rgba(34, 34, 36, 0.85);
-    --separator: rgba(255, 255, 255, 0.08);
-    --separator-strong: rgba(255, 255, 255, 0.14);
-    --text-primary: #f5f5f7;
-    --text-muted: #a1a1a6;
-    --text-tertiary: #6e6e73;
-    --accent: #0a84ff;
-    --accent-tint: rgba(10, 132, 255, 0.18);
-    --hover: rgba(255, 255, 255, 0.06);
-    --selected: rgba(10, 132, 255, 0.20);
-    --selection-bg: rgba(10, 132, 255, 0.40);
-    --caret: #0a84ff;
-    --kbd-bg: #2c2c2e;
-    --kbd-border: rgba(255, 255, 255, 0.14);
-
-    --surface-app: #1c1c1e;
-    --accent-success: #5eda94;
-    --accent-success-soft: rgba(48, 209, 88, 0.16);
-    --accent-warning: #ffa84a;
-    --accent-warning-soft: rgba(255, 168, 74, 0.16);
-    --danger: #ff8e8e;
-    --overlay-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
-  }
-
-  [data-theme="drac"] {
-    color-scheme: dark;
-    --content-bg: #1a2131;
-    --titlebar-bg: rgba(28, 36, 54, 0.92);
-    --toolbar-bg: rgba(28, 36, 54, 0.96);
-    --sidebar-bg: rgba(19, 27, 42, 0.88);
-    --separator: rgba(189, 147, 249, 0.10);
-    --separator-strong: rgba(189, 147, 249, 0.18);
-    --text-primary: #f8f8f2;
-    --text-muted: #b3b9c8;
-    --text-tertiary: #6272a4;
-    --accent: #bd93f9;
-    --accent-tint: rgba(189, 147, 249, 0.16);
-    --hover: rgba(189, 147, 249, 0.10);
-    --selected: rgba(189, 147, 249, 0.22);
-    --selection-bg: rgba(189, 147, 249, 0.42);
-    --caret: #bd93f9;
-    --kbd-bg: #28344a;
-    --kbd-border: rgba(189, 147, 249, 0.20);
-
-    --surface-app: #1a2131;
-    --accent-success: #50fa7b;
-    --accent-success-soft: rgba(80, 250, 123, 0.16);
-    --accent-warning: #ffb86c;
-    --accent-warning-soft: rgba(255, 184, 108, 0.16);
-    --danger: #ff5555;
-    --overlay-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
-  }
-}
-
-* {
-  box-sizing: border-box;
-}
-
-html,
-body {
-  height: 100%;
-}
-
-body {
-  margin: 0;
-  overflow: hidden;
-  color: var(--text-primary);
-  background: var(--surface-app);
-}
-
-.editor-shell {
-  display: flex;
-  flex-direction: column;
-  height: 100vh;
-}
-
-.editor-header {
-  display: flex;
-  align-items: center;
-  height: 38px;
-  flex-shrink: 0;
-  padding: 0 8px;
-  background: var(--toolbar-bg);
-  border-bottom: 1px solid var(--separator);
-  backdrop-filter: blur(20px) saturate(180%);
-  -webkit-backdrop-filter: blur(20px) saturate(180%);
-}
-
-.editor-header-main {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  width: 100%;
-  min-width: 0;
-}
-
-.header-lead {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex: 1;
-  min-width: 0;
-}
-
-.header-utility-actions {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.toolbar-group {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  height: 28px;
-  padding: 0 4px;
-  border-right: 1px solid var(--separator);
-}
-
-.toolbar-group:last-of-type {
-  border-right: none;
-}
-
-.toolbar-spacer {
-  flex: 1;
-}
-
-.toolbar-btn {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 26px;
-  padding: 0 10px;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--text-primary);
-  font-family: inherit;
-  font-size: 12px;
-  font-weight: 500;
-  letter-spacing: -0.005em;
-  cursor: pointer;
-  transition: background-color 0.12s ease, color 0.12s ease;
-}
-
-.toolbar-btn[disabled],
-.toolbar-btn.disabled {
-  opacity: 0.4;
-  pointer-events: none;
-}
-
-.toolbar-btn:hover {
-  background-color: var(--hover);
-}
-
-.toolbar-btn.active,
-.toolbar-btn.is-active {
-  background-color: var(--selected);
-  color: var(--accent);
-}
-
-.toolbar-btn svg {
-  width: 15px;
-  height: 15px;
-  flex-shrink: 0;
-}
-
-.toolbar-btn.icon-only {
-  padding: 0;
-  width: 26px;
-  justify-content: center;
-}
-
-/* Toolbar density: mirror of styles.css. icon-only buttons opt out. */
-html[data-toolbar-density="icon"] .toolbar-btn:not(.icon-only) > span.label { display: none; }
-html[data-toolbar-density="icon"] .toolbar-btn:not(.icon-only) { padding: 0; width: 26px; justify-content: center; }
-html[data-toolbar-density="label"] .toolbar-btn:not(.icon-only) > svg { display: none; }
-
-.tb-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 22px;
-  padding: 0 8px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--text-muted);
-}
-
-.tb-status[hidden] {
-  display: none;
-}
-
-.badge-tone-accent {
-  background: var(--accent-tint);
-  color: var(--accent);
-}
-
-.badge-tone-success {
-  background: var(--accent-success-soft);
-  color: var(--accent-success);
-}
-
-.badge-tone-warning {
-  background: var(--accent-warning-soft);
-  color: var(--accent-warning);
-}
-
-/* Segmented control (e.g. font-size A- / 18px / A+) */
-.seg {
-  display: inline-flex;
-  align-items: stretch;
-  padding: 2px;
-  border-radius: 7px;
-  background: var(--hover);
-  gap: 2px;
 }
 
 .seg > button,
 .seg > span {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
   height: 22px;
   padding: 0 8px;
-  border: none;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--text-primary);
-  font-family: inherit;
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.02em;
-  white-space: nowrap;
   min-width: 28px;
-}
-
-.seg > button {
-  cursor: pointer;
-}
-
-.seg > button:hover:not(.active):not(.is-active):not([disabled]) {
-  background: var(--hover);
-}
-
-.seg > button.active,
-.seg > button.is-active {
-  background: var(--content-bg);
-  color: var(--accent);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
-}
-
-.seg > button[disabled] {
-  opacity: 0.4;
-  cursor: default;
 }
 
 .seg > span {
@@ -322,122 +19,12 @@ html[data-toolbar-density="label"] .toolbar-btn:not(.icon-only) > svg { display:
   min-width: 44px;
 }
 
-.switch {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  width: 36px;
-  height: 20px;
-  padding: 0;
-  border: 1px solid var(--separator-strong);
-  border-radius: 999px;
-  background: transparent;
-  cursor: pointer;
-  transition: background-color 0.15s ease, border-color 0.15s ease;
-  flex-shrink: 0;
-}
-
-.switch::before {
-  content: "";
-  position: absolute;
-  top: 1px;
-  left: 1px;
-  width: 16px;
-  height: 16px;
-  border-radius: 999px;
-  background: var(--text-muted);
-  transition: transform 0.18s ease, background-color 0.15s ease;
-}
-
-.switch.active,
-.switch[aria-pressed="true"] {
-  background: var(--accent);
-  border-color: transparent;
-}
-
-.switch.active::before,
-.switch[aria-pressed="true"]::before {
-  transform: translateX(16px);
-  background: #ffffff;
-}
-
-/* Docked find bar slot between toolbar and content */
-.find-bar-slot {
-  display: flex;
-  flex-shrink: 0;
-}
-
-.find-bar-slot:empty {
-  display: none;
-}
-
-.find-overlay {
-  display: none;
-  flex: 1;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 10px;
-  background: var(--toolbar-bg);
-  border-bottom: 1px solid var(--separator);
-  backdrop-filter: blur(20px) saturate(180%);
-  -webkit-backdrop-filter: blur(20px) saturate(180%);
-}
-
 .find-overlay.show {
-  display: flex;
   flex-wrap: wrap;
 }
 
 .find-input {
   width: 210px;
-  padding: 6px 8px;
-  border: 1px solid var(--separator-strong);
-  border-radius: 6px;
-  background: transparent;
-  color: var(--text-primary);
-  font-family: inherit;
-  font-size: 12px;
-}
-
-.find-count {
-  min-width: 60px;
-  color: var(--text-muted);
-  font-size: 11px;
-  text-align: center;
-  font-family: "IBM Plex Mono", "SFMono-Regular", Consolas, monospace;
-  font-variant-numeric: tabular-nums;
-}
-
-.find-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 26px;
-  height: 26px;
-  border: 1px solid var(--separator);
-  border-radius: 6px;
-  background: transparent;
-  color: var(--text-primary);
-  cursor: pointer;
-  font-size: 12px;
-  line-height: 1;
-}
-
-.find-btn:hover {
-  background: var(--hover);
-}
-
-.find-toggle {
-  font-family: "IBM Plex Mono", "SFMono-Regular", Consolas, monospace;
-  padding: 0 6px;
-  min-width: 26px;
-}
-
-.find-toggle[aria-pressed="true"],
-.find-toggle.active {
-  background: var(--accent-tint);
-  border-color: var(--accent);
-  color: var(--accent);
 }
 
 .replace-row {
@@ -486,10 +73,6 @@ html[data-toolbar-density="label"] .toolbar-btn:not(.icon-only) > svg { display:
   -webkit-backdrop-filter: blur(20px) saturate(180%);
 }
 
-.editor-inspector[hidden] {
-  display: none;
-}
-
 .inspector-label {
   color: var(--text-tertiary);
   font-size: 10.5px;
@@ -506,10 +89,10 @@ html[data-toolbar-density="label"] .toolbar-btn:not(.icon-only) > svg { display:
 .inspector-value {
   color: var(--text-primary);
   font-size: 12.5px;
-  font-family: "IBM Plex Mono", "SFMono-Regular", Consolas, monospace;
+  font-family: var(--font-mono);
 }
 
-/* === CodeMirror 6 host (replaces the textarea/gutter/mirror stack) === */
+/* CodeMirror 6 host */
 .editor-cm-host {
   position: absolute;
   inset: 0;
@@ -525,7 +108,7 @@ html[data-toolbar-density="label"] .toolbar-btn:not(.icon-only) > svg { display:
 }
 
 .cm-editor .cm-scroller {
-  font-family: var(--editor-font-family, "IBM Plex Mono", "SFMono-Regular", Consolas, monospace);
+  font-family: var(--editor-font-family, var(--font-mono));
   font-size: var(--editor-font-size);
   line-height: 1.6;
 }
@@ -628,10 +211,6 @@ html[data-toolbar-density="label"] .toolbar-btn:not(.icon-only) > svg { display:
   font-weight: 700;
 }
 
-.cm-editor .tok-strikethrough {
-  text-decoration: line-through;
-}
-
 .cm-editor .tok-link {
   color: var(--accent);
   text-decoration: underline;
@@ -641,82 +220,8 @@ html[data-toolbar-density="label"] .toolbar-btn:not(.icon-only) > svg { display:
   color: var(--text-muted);
 }
 
-.cm-editor .tok-monospace {
-  background: var(--kbd-bg);
-  border-radius: 3px;
-}
-
-.cm-editor .tok-quote {
-  color: var(--text-muted);
-  font-style: italic;
-}
-
-.cm-editor .tok-meta,
-.cm-editor .tok-processingInstruction {
+.cm-editor .tok-meta {
   color: var(--text-tertiary);
-}
-
-.cm-editor .tok-contentSeparator {
-  color: var(--text-tertiary);
-  font-weight: 700;
-}
-
-/* Command palette modal (shared styles with viewer; duplicated so editor
-   window doesn't depend on styles.css) */
-.cmd-palette-backdrop {
-  position: fixed; inset: 0;
-  background: rgba(0, 0, 0, 0.3);
-  z-index: 2000;
-  display: none;
-  align-items: flex-start;
-  justify-content: center;
-  padding-top: 12vh;
-}
-.cmd-palette-backdrop.show { display: flex; }
-.cmd-palette {
-  width: min(560px, 92vw);
-  max-height: 60vh;
-  display: flex;
-  flex-direction: column;
-  background: var(--toolbar-bg);
-  border: 1px solid var(--separator);
-  border-radius: 10px;
-  box-shadow: var(--overlay-shadow);
-  backdrop-filter: blur(20px) saturate(180%);
-  -webkit-backdrop-filter: blur(20px) saturate(180%);
-  overflow: hidden;
-}
-.cmd-palette-input {
-  border: none; outline: none;
-  padding: 14px 16px;
-  font-size: 14px;
-  background: transparent;
-  color: var(--text-primary);
-  border-bottom: 1px solid var(--separator);
-  font-family: inherit;
-}
-.cmd-palette-list {
-  overflow-y: auto;
-  max-height: calc(60vh - 48px);
-}
-.cmd-palette-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 8px 16px;
-  cursor: pointer;
-  font-size: 13px;
-  color: var(--text-primary);
-}
-.cmd-palette-item.active {
-  background: var(--selected);
-  color: var(--accent);
-}
-.cmd-palette-item .hint {
-  color: var(--text-muted);
-  font-size: 11px;
-  font-family: "IBM Plex Mono", "SFMono-Regular", Consolas, monospace;
 }
 
 @media (max-width: 900px) {
@@ -744,7 +249,7 @@ html[data-toolbar-density="label"] .toolbar-btn:not(.icon-only) > svg { display:
     background: #fff;
   }
 
-  .editor-shell,
+  .app-shell,
   .cmd-palette-backdrop {
     display: none !important;
   }
@@ -754,7 +259,7 @@ html[data-toolbar-density="label"] .toolbar-btn:not(.icon-only) > svg { display:
     margin: 0;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
-    font-family: var(--editor-font-family, "IBM Plex Mono", "SFMono-Regular", Consolas, monospace);
+    font-family: var(--editor-font-family, var(--font-mono));
     font-size: var(--editor-font-size);
     line-height: 1.6;
   }

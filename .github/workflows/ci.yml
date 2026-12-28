@@ -1,13 +1,12 @@
 name: CI
 
+# Runs for every pull request: main requires "CI Success", and a run skipped by a
+# path filter never reports it.
 on:
   pull_request:
     branches:
       - main
       - dev
-    paths:
-      - 'boltpage/**'
-      - '.github/workflows/**'
   workflow_dispatch:
 
 env:
@@ -129,9 +128,6 @@ jobs:
       - name: Build application (unsigned)
         working-directory: boltpage
         run: npm run tauri build -- --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
-        env:
-          TAURI_PRIVATE_KEY: ""
-          TAURI_KEY_PASSWORD: ""
 
       - name: List build artifacts
         shell: bash

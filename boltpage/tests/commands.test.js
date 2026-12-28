@@ -28,10 +28,7 @@ test('duplicate key bindings are rejected', () => {
     assert.throws(() => createCommands(table, focused), /"search" is already bound to "find": Ctrl\+Shift\+F/);
 });
 
-test('a duplicate is caught in a second binding, a chord and a native binding', () => {
-    const second = recording([{ id: 'a', keys: 'Mod+G' }, { id: 'b', keys: ['Mod+J', 'Mod+G'] }]);
-    assert.throws(() => createCommands(second.table, focused), /already bound to "a"/);
-
+test('a duplicate is caught in a chord and a native binding', () => {
     const chord = recording([{ id: 'a', keys: 'Mod+K Mod+P' }, { id: 'b', keys: 'Mod+K Mod+P' }]);
     assert.throws(() => createCommands(chord.table, focused), /already bound to "a"/);
 
@@ -58,18 +55,6 @@ test('an unknown modifier is rejected', () => {
     assert.throws(() => createCommands(table, focused), /Unknown modifier "Cmd"/);
 });
 
-test('more-specific shortcuts are ordered before less-specific ones', () => {
-    const { table } = recording([
-        { id: 'find', keys: 'Mod+F' },
-        { id: 'save', keys: 'Mod+S' },
-        { id: 'search', keys: 'Mod+Shift+F' },
-        { id: 'replace', keys: 'Mod+Alt+F' },
-    ]);
-    const { shortcuts } = createCommands(table, focused);
-    // Equal modifier counts keep table order.
-    assert.deepEqual(strokes(shortcuts), ['cs+f', 'ca+f', 'c+f', 'c+s']);
-});
-
 test('a shortcut runs its own command', () => {
     const { ran, table } = recording([
         { id: 'find', keys: 'Mod+F' },
@@ -86,7 +71,7 @@ test('the palette hint is derived from the binding', () => {
         { id: 'find', keys: 'Mod+F', label: 'Find' },
         { id: 'search', keys: 'Mod+Shift+F', label: 'Search' },
         { id: 'replace', keys: 'Mod+Alt+F', label: 'Replace' },
-        { id: 'next', keys: ['Mod+G', 'F3'], label: 'Find Next' },
+        { id: 'next', keys: 'Mod+G', label: 'Find Next' },
         { id: 'palette', keys: 'Mod+K Mod+P', label: 'Palette' },
         { id: 'new', keys: 'Mod+N', native: true, label: 'New File' },
         { id: 'wrap', label: 'Toggle Word Wrap' },
@@ -103,18 +88,18 @@ test('the palette hint is derived from the binding', () => {
     });
 });
 
-test('every binding gets a handler, except a native one', () => {
+test('a native binding gets no handler', () => {
     const { ran, table } = recording([
-        { id: 'next', keys: ['Mod+G', 'F3'] },
+        { id: 'next', keys: 'F3' },
         { id: 'new', keys: 'Mod+N', native: true },
     ]);
     const { shortcuts } = createCommands(table, focused);
-    assert.deepEqual(strokes(shortcuts), ['c+g', '+f3']);
-    for (const s of shortcuts) s.action();
-    assert.deepEqual(ran, ['next', 'next']);
+    assert.deepEqual(strokes(shortcuts), ['+f3']);
+    shortcuts[0].action();
+    assert.deepEqual(ran, ['next']);
 });
 
-test('chords are grouped by prefix in the setupChordShortcuts shape', () => {
+test('chords are grouped by their first key', () => {
     const { ran, table } = recording([
         { id: 'palette', keys: 'Mod+K Mod+P' },
         { id: 'zen', keys: 'Mod+K Z' },
@@ -123,13 +108,10 @@ test('chords are grouped by prefix in the setupChordShortcuts shape', () => {
     const { chords, shortcuts } = createCommands(table, focused);
     assert.deepEqual(strokes(shortcuts), ['c+f']);
     assert.equal(chords.length, 1);
-    const { secondKeys, ...prefix } = chords[0];
-    assert.deepEqual(prefix, { key1: 'k', ctrl1: true, shift1: false, alt1: false });
-    assert.deepEqual(secondKeys.map(({ action, ...rest }) => rest), [
-        { key2: 'p', ctrl2: true, shift2: false, alt2: false },
-        { key2: 'z', ctrl2: false, shift2: false, alt2: false },
-    ]);
-    secondKeys[1].action();
+    const { first, seconds } = chords[0];
+    assert.deepEqual(first, { key: 'k', ctrl: true, shift: false, alt: false });
+    assert.deepEqual(strokes(seconds), ['c+p', '+z']);
+    seconds[1].action();
     assert.deepEqual(ran, ['zen']);
 });
 
@@ -137,20 +119,18 @@ test('menu events respect the focus guard', async () => {
     let hasFocus = false;
     const { ran, table } = recording([
         { id: 'find', menu: 'menu-find' },
-        { id: 'theme', menu: 'menu-theme', needsFocus: false },
         { id: 'save', keys: 'Mod+S' },
     ]);
     const { handlers, listen } = fakeListen();
     await createCommands(table, { mac: true, hasFocus: () => hasFocus }).listenMenu(listen);
-    assert.deepEqual([...handlers.keys()], ['menu-find', 'menu-theme']);
+    assert.deepEqual([...handlers.keys()], ['menu-find']);
 
     handlers.get('menu-find')();
-    handlers.get('menu-theme')();
-    assert.deepEqual(ran, ['theme']);
+    assert.deepEqual(ran, []);
 
     hasFocus = true;
     handlers.get('menu-find')();
-    assert.deepEqual(ran, ['theme', 'find']);
+    assert.deepEqual(ran, ['find']);
 });
 
 test('menuDelay checks focus after the delay', async (t) => {
@@ -188,7 +168,7 @@ test('an unavailable command is skipped by all three surfaces', async () => {
     const press = (key) => commands.shortcuts.find(s => s.key === key).action();
 
     press('f');
-    commands.chords[0].secondKeys[0].action();
+    commands.chords[0].seconds[0].action();
     handlers.get('menu-find')();
     assert.deepEqual(ran, []);
     assert.deepEqual(commands.paletteActions().map(a => a.id), ['open']);
@@ -196,7 +176,7 @@ test('an unavailable command is skipped by all three surfaces', async () => {
     // The predicate is read each time, not once at build.
     available = true;
     press('f');
-    commands.chords[0].secondKeys[0].action();
+    commands.chords[0].seconds[0].action();
     handlers.get('menu-find')();
     assert.deepEqual(ran, ['find', 'palette', 'find']);
     assert.deepEqual(commands.paletteActions().map(a => a.id), ['find', 'open']);

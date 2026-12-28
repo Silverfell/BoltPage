@@ -86,11 +86,11 @@ npm run tauri dev
 # Build for production (unsigned)
 npm run tauri build
 
-# For signed builds (macOS/Windows), configure credentials first:
+# For signed macOS builds, configure credentials first:
 # 1. Copy the environment template
 cp .env.example .env
 
-# 2. Edit .env with your Apple/Windows signing credentials
+# 2. Edit .env with your Apple signing credentials
 # 3. Then run the release build script
 ./build-release.sh
 ```
@@ -101,20 +101,20 @@ For distributing signed applications:
 
 1. **Copy the environment template:**
    ```bash
+   cd boltpage
    cp .env.example .env
    ```
 
 2. **Edit `.env` with your credentials:**
    - **macOS**: Requires Apple Developer account, signing certificate, and app-specific password
-   - **Windows**: Requires code signing certificate (optional but recommended)
+   - **Windows**: Nothing to set here; a signing certificate (optional) is configured in `src-tauri/tauri.conf.json` under `bundle.windows`
 
 3. **Run the release build:**
    ```bash
-   cd boltpage
    ./build-release.sh
    ```
 
-The `.env` file is gitignored and will never be committed. See `.env.example` for all required variables.
+The `.env` file is gitignored and will never be committed. See `boltpage/.env.example` for all required variables.
 
 
 ## Development

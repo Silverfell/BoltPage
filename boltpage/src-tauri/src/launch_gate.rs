@@ -8,8 +8,7 @@
 //!
 //! Every method is synchronous and takes the one lock for its whole body.
 //! Callers record intent at event delivery, never from a spawned task: a
-//! record deferred to a task races window creation (the original cold-start
-//! session-restore bug).
+//! record deferred to a task races window creation.
 
 use std::collections::HashSet;
 use std::sync::Mutex;

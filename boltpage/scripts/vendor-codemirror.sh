@@ -1,6 +1,7 @@
 #!/bin/sh
 # Builds the vendored CodeMirror 6 bundle at src/assets/vendor/codemirror/.
-# Versions are pinned exactly; bump them here, re-run, and re-audit.
+# Versions are pinned exactly, those of the packages they pull in included, so a
+# run gives the committed bundle again; bump them here, re-run, and re-audit.
 # The bundle is committed; this script only needs to run when upgrading.
 
 set -e
@@ -14,8 +15,6 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 cd "$WORK_DIR"
 npm init -y --silent > /dev/null
 
-# Pinned exact versions (audited 2026-06-11: no eval / new Function;
-# codemirror-vim added 2026-08-30, same audit).
 npm install --silent --save-exact \
   codemirror@6.0.2 \
   @codemirror/view@6.43.1 \
@@ -25,7 +24,23 @@ npm install --silent --save-exact \
   @codemirror/lang-markdown@6.5.0 \
   @codemirror/search@6.7.0 \
   @lezer/highlight@1.2.3 \
-  @replit/codemirror-vim@6.4.0
+  @replit/codemirror-vim@6.4.0 \
+  @lezer/common@1.5.2 \
+  @lezer/markdown@1.7.2 \
+  @lezer/lr@1.4.10 \
+  @codemirror/lang-html@6.4.12 \
+  @codemirror/lang-css@6.3.1 \
+  @codemirror/lang-javascript@6.2.5 \
+  @codemirror/autocomplete@6.20.3 \
+  @codemirror/lint@6.9.7 \
+  style-mod@4.1.3 \
+  w3c-keyname@2.2.8 \
+  crelt@1.0.7 \
+  @lezer/html@1.3.13 \
+  @lezer/css@1.3.6 \
+  @lezer/javascript@1.5.4 \
+  @marijn/find-cluster-break@1.0.4 \
+  esbuild@0.28.2
 
 cat > entry.js << 'EOF'
 // Explicit exports only. basicSetup is deliberately excluded: its searchKeymap
@@ -53,7 +68,7 @@ export { classHighlighter, tags } from '@lezer/highlight';
 export { vim, Vim } from '@replit/codemirror-vim';
 EOF
 
-npx --yes esbuild entry.js --bundle --minify --format=esm \
+npx esbuild entry.js --bundle --minify --format=esm \
   --outfile=codemirror.min.js
 
 # Vendor audit: the CSP (script-src 'self', no unsafe-eval) must hold.

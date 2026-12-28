@@ -1,20 +1,29 @@
+use markrust_core::Kind;
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::constants::EVENT_WORKSPACE_CHANGED;
-use crate::prefs;
+use crate::io::off_main_thread;
+use crate::prefs::{self, WORKSPACE_FOLDER};
 use crate::AppState;
 
-/// Extensions surfaced in the workspace tree and quick switcher; matches the
-/// render allowlist plus pdf (viewable). Also the allowlist for in-document
-/// relative link targets (io::resolve_doc_link).
-pub(crate) const WORKSPACE_EXTENSIONS: &[&str] = &[
-    "md", "markdown", "mdown", "mkd", "mkdn", "json", "yaml", "yml", "txt", "pdf",
-];
+/// Every extension the app opens: those markrust_core renders, plus pdf.
+pub(crate) static WORKSPACE_EXTENSIONS: LazyLock<Vec<&str>> = LazyLock::new(|| {
+    Kind::ALL
+        .iter()
+        .flat_map(|kind| kind.extensions())
+        .copied()
+        .chain([PDF_EXTENSION])
+        .collect()
+});
 
-/// Quick-switcher index caps; truncation is reported, never silent.
+pub(crate) const PDF_EXTENSION: &str = "pdf";
+
+/// Caps on the walk behind the file list and search; hitting one sets
+/// `truncated`.
 const MAX_WORKSPACE_FILES: usize = 2000;
 const MAX_WORKSPACE_DEPTH: usize = 8;
 
@@ -41,7 +50,8 @@ fn is_generated_dir(dir: &Path) -> bool {
             .any(|marker| dir.join(marker).is_file())
 }
 
-/// Full-text search caps; truncation is reported, never silent.
+/// Full-text search limits. Only the result cap sets `truncated`; oversized
+/// files are skipped.
 const MAX_SEARCH_RESULTS: usize = 500;
 const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const SEARCH_PREVIEW_CHARS: usize = 200;
@@ -133,9 +143,6 @@ impl WorkspaceIndex {
             if !is_dir && !is_supported_file(&path) {
                 continue;
             }
-            // Containment: a symlink (file or directory) whose canonical
-            // target leaves the root is skipped, so nothing outside the
-            // folder is disclosed or read.
             match fs::canonicalize(&path) {
                 Ok(canon) if canon.starts_with(&self.canonical_root) => {}
                 _ => continue,
@@ -182,7 +189,7 @@ impl WorkspaceIndex {
             let is_pdf = path
                 .extension()
                 .and_then(|e| e.to_str())
-                .map(|e| e.eq_ignore_ascii_case("pdf"))
+                .map(|e| e.eq_ignore_ascii_case(PDF_EXTENSION))
                 .unwrap_or(false);
             if is_pdf {
                 continue;
@@ -261,23 +268,20 @@ pub(crate) async fn open_folder_dialog(app: AppHandle) -> Result<Option<String>,
     use tauri_plugin_dialog::DialogExt;
 
     let app_clone = app.clone();
-    let folder = tauri::async_runtime::spawn_blocking(move || {
-        app_clone.dialog().file().blocking_pick_folder()
-    })
-    .await
-    .map_err(|e| format!("Join error: {e}"))?;
+    let folder =
+        off_main_thread(move || Ok(app_clone.dialog().file().blocking_pick_folder())).await?;
 
     let Some(folder) = folder else {
         return Ok(None);
     };
     let folder_str = folder.to_string();
-    let previous = prefs::read_string_pref(&app, "workspace_folder");
+    let previous = prefs::read_string_pref(&app, WORKSPACE_FOLDER);
     app.state::<AppState>()
         .grants
         .replace_dir(previous.as_deref(), &folder_str)?;
     prefs::save_preference_key_inner(
         &app,
-        "workspace_folder",
+        WORKSPACE_FOLDER,
         serde_json::Value::String(folder_str.clone()),
     )
     .await?;
@@ -290,7 +294,7 @@ pub(crate) async fn open_folder_dialog(app: AppHandle) -> Result<Option<String>,
 /// launches). None when unset or no longer a directory.
 #[tauri::command]
 pub(crate) async fn get_workspace_folder(app: AppHandle) -> Result<Option<String>, String> {
-    let Some(folder) = prefs::read_string_pref(&app, "workspace_folder") else {
+    let Some(folder) = prefs::read_string_pref(&app, WORKSPACE_FOLDER) else {
         return Ok(None);
     };
     if !Path::new(&folder).is_dir() {
@@ -302,13 +306,11 @@ pub(crate) async fn get_workspace_folder(app: AppHandle) -> Result<Option<String
 
 #[tauri::command]
 pub(crate) async fn clear_workspace_folder(app: AppHandle) -> Result<(), String> {
-    // Revoke the directory grant, not just the preference: otherwise the folder
-    // stays granted and backend commands keep read/write access to it
-    // until the process exits.
-    if let Some(folder) = prefs::read_string_pref(&app, "workspace_folder") {
+    // Otherwise the folder stays readable and writable until the process exits.
+    if let Some(folder) = prefs::read_string_pref(&app, WORKSPACE_FOLDER) {
         app.state::<AppState>().grants.revoke_dir(&folder);
     }
-    prefs::save_preference_key_inner(&app, "workspace_folder", serde_json::Value::Null).await?;
+    prefs::save_preference_key_inner(&app, WORKSPACE_FOLDER, serde_json::Value::Null).await?;
     announce_folder(&app, None);
     Ok(())
 }
@@ -326,15 +328,12 @@ async fn ask_index<T: Send + 'static>(
     app: &AppHandle,
     ask: impl FnOnce(&WorkspaceIndex) -> T + Send + 'static,
 ) -> Result<Option<T>, String> {
-    let Some(folder) = prefs::read_string_pref(app, "workspace_folder") else {
+    let Some(folder) = prefs::read_string_pref(app, WORKSPACE_FOLDER) else {
         return Ok(None);
     };
     app.state::<AppState>().grants.authorize(&folder)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        WorkspaceIndex::open(Path::new(&folder)).map(|index| Some(ask(&index)))
-    })
-    .await
-    .map_err(|e| format!("Join error: {e}"))?
+    off_main_thread(move || WorkspaceIndex::open(Path::new(&folder)).map(|index| Some(ask(&index))))
+        .await
 }
 
 /// One lazy level of the workspace tree.
