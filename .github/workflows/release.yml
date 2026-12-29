@@ -27,18 +27,10 @@ jobs:
         fi
 
   build-macos:
-    name: build-macos (${{ matrix.arch }})
+    # Both architectures in one job: GitHub often has no free macOS machine, and
+    # a job per architecture needs two.
     needs: check-tag
     runs-on: macos-15
-    strategy:
-      matrix:
-        include:
-          - arch: arm64
-            target: aarch64-apple-darwin
-            dmg: ARM_DMG
-          - arch: x64
-            target: x86_64-apple-darwin
-            dmg: X64_DMG
 
     steps:
     - name: Checkout repository
@@ -54,7 +46,7 @@ jobs:
     - name: Setup Rust
       uses: dtolnay/rust-toolchain@stable
       with:
-        targets: ${{ matrix.target }}
+        targets: aarch64-apple-darwin,x86_64-apple-darwin
 
     - name: Install dependencies
       run: |
@@ -75,7 +67,7 @@ jobs:
         security default-keychain -s build.keychain
         security unlock-keychain -p "$APPLE_CERTIFICATE_PASSWORD" build.keychain
         # 6h timeout (> the max job duration) so the keychain cannot auto-lock
-        # while the build or the notarization runs.
+        # while the builds or the notarizations run.
         security set-keychain-settings -t 21600 -u build.keychain
 
         # Import certificate (decode base64)
@@ -92,7 +84,7 @@ jobs:
         # Verify certificate
         security find-identity -v -p codesigning build.keychain
         
-    - name: Build macOS app
+    - name: Build macOS apps
       env:
         APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -100,27 +92,38 @@ jobs:
         APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
       run: |
         cd boltpage
-        npx tauri build --target ${{ matrix.target }}
+        for target in aarch64-apple-darwin x86_64-apple-darwin; do
+          npx tauri build --target "$target"
+        done
 
     # Tauri names DMGs BoltPage_<ver>_<rust-arch>.dmg; the cask URLs use the
     # release-identity.sh names.
-    - name: Notarize, staple and rename the DMG
+    - name: Notarize, staple and rename the DMGs
       env:
         APPLE_ID: ${{ secrets.APPLE_ID }}
         APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
         APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
       run: |
-        DMG=$(sh boltpage/scripts/release-identity.sh ${{ matrix.dmg }})
-        cd boltpage/target/${{ matrix.target }}/release/bundle/dmg
-        mv BoltPage_*.dmg "$DMG"
-        xcrun notarytool submit "$DMG" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
-        xcrun stapler staple "$DMG"
+        for build in aarch64-apple-darwin:ARM_DMG x86_64-apple-darwin:X64_DMG; do
+          DMG=$(sh "$GITHUB_WORKSPACE/boltpage/scripts/release-identity.sh" "${build#*:}")
+          cd "$GITHUB_WORKSPACE/boltpage/target/${build%%:*}/release/bundle/dmg"
+          mv BoltPage_*.dmg "$DMG"
+          xcrun notarytool submit "$DMG" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+          xcrun stapler staple "$DMG"
+        done
 
-    - name: Upload macOS artifacts
+    - name: Upload macOS ARM64 artifacts
       uses: actions/upload-artifact@v4
       with:
-        name: macos-${{ matrix.arch }}-build
-        path: boltpage/target/${{ matrix.target }}/release/bundle/dmg/
+        name: macos-arm64-build
+        path: boltpage/target/aarch64-apple-darwin/release/bundle/dmg/
+        retention-days: 30
+
+    - name: Upload macOS x86_64 artifacts
+      uses: actions/upload-artifact@v4
+      with:
+        name: macos-x64-build
+        path: boltpage/target/x86_64-apple-darwin/release/bundle/dmg/
         retention-days: 30
 
     - name: Clean up keychain
