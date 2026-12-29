@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createFindBar } from '../src/find-bar.js';
+import { fakeClock } from './support/fake-clock.js';
 
 const DEBOUNCE_MS = 80;
 
@@ -51,22 +52,6 @@ function makeDocument() {
     return doc;
 }
 
-function makeClock() {
-    let now = 0;
-    let nextId = 1;
-    const pending = new Map();
-    return {
-        setTimeout(fn, ms) { pending.set(nextId, { fn, at: now + ms }); return nextId++; },
-        clearTimeout(id) { pending.delete(id); },
-        advance(ms) {
-            now += ms;
-            for (const [id, timer] of [...pending]) {
-                if (timer.at <= now) { pending.delete(id); timer.fn(); }
-            }
-        },
-    };
-}
-
 /**
  * A bar over a fake window. `h.matches` is how many matches the next search
  * finds; `h.calls` records every adapter call that changes something.
@@ -74,7 +59,7 @@ function makeClock() {
 function harness({ replace = false, focus = false, jumpToSelection = false } = {}) {
     const document = makeDocument();
     const slot = document.body.appendChild(document.createElement('div'));
-    const clock = makeClock();
+    const clock = fakeClock();
     const h = { document, slot, clock, calls: [], matches: 3, current: -1, available: true, selection: '' };
     const adapter = {
         available: () => h.available,

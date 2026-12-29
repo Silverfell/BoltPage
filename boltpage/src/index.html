@@ -4,6 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>BoltPage</title>
+    <link rel="stylesheet" href="shared.css">
     <link rel="stylesheet" href="styles.css">
     <link rel="stylesheet" href="/assets/vendor/katex/katex.min.css">
     <script type="module" src="/main.js" defer></script>
@@ -14,13 +15,13 @@
             <div class="header-main">
                 <div class="header-lead">
                     <div class="toolbar-group">
-                        <button id="open-btn" class="toolbar-btn button-prominent" title="Open file (Ctrl+O)">
+                        <button id="open-btn" class="toolbar-btn button-prominent" title="Open file" data-shortcut="open">
                             <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2">
                                 <path d="M3 7V4a1 1 0 011-1h5l2 2h5a1 1 0 011 1v1M3 7v9a1 1 0 001 1h12a1 1 0 001-1V8a1 1 0 00-1-1h-6l-2-2H4a1 1 0 00-1 1v1z"/>
                             </svg>
                             <span class="label">Open</span>
                         </button>
-                        <button id="new-btn" class="toolbar-btn" title="New file (Ctrl+N)">
+                        <button id="new-btn" class="toolbar-btn" title="New file" data-shortcut="new">
                             <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2">
                                 <path d="M10 4v12M4 10h12"/>
                             </svg>
@@ -28,13 +29,13 @@
                         </button>
                     </div>
                     <div class="toolbar-group">
-                        <button id="edit-btn" class="toolbar-btn" title="Edit (Ctrl+E)">
+                        <button id="edit-btn" class="toolbar-btn" title="Edit" data-shortcut="use-selection-or-edit">
                             <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2">
                                 <path d="M14.5 2.5a2.121 2.121 0 113 3L6 17H3v-3L14.5 2.5z"/>
                             </svg>
                             <span class="label">Edit</span>
                         </button>
-                        <button id="export-btn" class="toolbar-btn" title="Export HTML (Ctrl+Shift+E)">
+                        <button id="export-btn" class="toolbar-btn" title="Export HTML" data-shortcut="export-html">
                             <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2">
                                 <path d="M10 3v9"/>
                                 <path d="M6.5 8.5L10 12l3.5-3.5"/>
@@ -44,7 +45,7 @@
                         </button>
                     </div>
                     <div class="toolbar-group">
-                        <button id="find-btn" class="toolbar-btn" title="Find (Ctrl+F)">
+                        <button id="find-btn" class="toolbar-btn" title="Find" data-shortcut="find">
                             <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2">
                                 <circle cx="8.5" cy="8.5" r="5.5"/>
                                 <path d="M13 13l4 4"/>
@@ -63,7 +64,7 @@
                 <div class="header-utility-actions">
                     <span id="update-status" class="tb-status" hidden></span>
                     <div class="theme-btn-wrapper">
-                        <button id="theme-btn" class="toolbar-btn icon-only" title="View options (Ctrl+T)" aria-label="View options">
+                        <button id="theme-btn" class="toolbar-btn icon-only" title="View options" data-shortcut="theme-menu" aria-label="View options">
                             <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2">
                                 <path d="M4 5h12M4 10h12M4 15h12"/>
                             </svg>
@@ -72,9 +73,9 @@
                             <div class="menu-section">
                                 <span class="menu-section-label">Appearance</span>
                                 <div class="seg" role="group" aria-label="Theme">
-                                    <button class="theme-option" data-theme="light">Light</button>
-                                    <button class="theme-option" data-theme="dark">Dark</button>
-                                    <button class="theme-option" data-theme="drac">Drac</button>
+                                    <button class="theme-option" data-theme-choice="light">Light</button>
+                                    <button class="theme-option" data-theme-choice="dark">Dark</button>
+                                    <button class="theme-option" data-theme-choice="drac">Drac</button>
                                 </div>
                             </div>
                             <div class="menu-divider"></div>
@@ -182,7 +183,7 @@
                                 <div class="lbl">Recent</div>
                             </div>
                             <div class="kbd-hint">
-                                Or use <kbd>Ctrl+O</kbd> to open · <kbd>Ctrl+N</kbd> to create
+                                Or use <kbd data-shortcut="open"></kbd> to open · <kbd data-shortcut="new"></kbd> to create
                             </div>
                         </div>
                     </div>

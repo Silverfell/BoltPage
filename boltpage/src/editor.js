@@ -1,18 +1,10 @@
 import {
-    MIN_FONT_SIZE,
-    MAX_FONT_SIZE,
-    EDITOR_FONT_SIZE_OFFSET,
     setBadgeState,
+    showFontSize,
     applyThemeToDocument,
     applyFontFamily,
-    setupKeyboardShortcuts,
-    setupChordShortcuts,
-    createCommandPalette,
-    isUrlLike,
     kindFromPath,
     resolveFontStack,
-    IS_MAC,
-    localizeShortcutLabels,
 } from './shared.js';
 import {
     EVENT_FILE_CHANGED,
@@ -38,10 +30,12 @@ import {
     KIND_TXT,
 } from './constants.js';
 import { createScrollSync } from './scroll-sync.js';
-import { createDocumentSession } from './document-session.js';
-import { createAppearance } from './appearance.js';
+import { createDocumentSession, settleBeforeClose } from './document-session.js';
+import { createAppearance, savePreference } from './appearance.js';
 import { createFindBar } from './find-bar.js';
 import { createCommands } from './commands.js';
+import { createCommandPalette } from './command-palette.js';
+import { IS_MAC, setupKeyboardShortcuts, setupChordShortcuts, showShortcuts } from './shortcuts.js';
 // Vendored CodeMirror 6 (pinned build, see scripts/vendor-codemirror.sh).
 // Assembled from explicit extensions; basicSetup is deliberately not used
 // because its searchKeymap (Mod-F) would conflict with the docked find bar.
@@ -101,12 +95,9 @@ let session = null;
 let loadError = null;
 // What Rust was last told about unsaved text (a quit waits for it).
 let reportedUnsaved = false;
-let previewWindow = null;
 let wordWrapEnabled = false;
 let showLineNumbers = true;
-let closeEventSent = false;
 let inspectorRafId = null;
-let commandPalette = null;
 // On-type preview: debounce + size guard for buffer broadcasts.
 const BUFFER_BROADCAST_DEBOUNCE_MS = 150;
 const BUFFER_BROADCAST_MAX_CHARS = 2_000_000;
@@ -119,13 +110,17 @@ const wrapCompartment = new Compartment();
 const vimCompartment = new Compartment();
 let vimModeEnabled = false;
 
+const gutterExtension = () => (showLineNumbers ? [lineNumbers(), foldGutter()] : []);
+const wrapExtension = () => (wordWrapEnabled ? EditorView.lineWrapping : []);
+const vimExtension = () => (vimModeEnabled ? vim() : []);
+
 // === Editor view =================================================
 
 function buildEditorExtensions() {
     return [
         // vim() must precede every other keymap or its Normal-mode bindings
         // lose to them (per @replit/codemirror-vim docs).
-        vimCompartment.of(vimModeEnabled ? vim() : []),
+        vimCompartment.of(vimExtension()),
         history(),
         drawSelection(),
         // Multi-cursor: Alt+click adds carets, Alt+drag column-selects.
@@ -141,8 +136,8 @@ function buildEditorExtensions() {
         // editorScrollableHeight).
         scrollPastEnd(),
         codeFolding(),
-        gutterCompartment.of(showLineNumbers ? [lineNumbers(), foldGutter()] : []),
-        wrapCompartment.of(wordWrapEnabled ? EditorView.lineWrapping : []),
+        gutterCompartment.of(gutterExtension()),
+        wrapCompartment.of(wrapExtension()),
         // GFM-flavored base so strikethrough/tables/task lists highlight.
         markdown({ base: markdownLanguage, pasteURLAsLink: canFormat() }),
         syntaxHighlighting(classHighlighter),
@@ -209,22 +204,14 @@ function setBufferText(text, why) {
 
 // === Chrome: font size, density, inspector ======================
 
-function updateFontSizeControls() {
-    const indicator = document.getElementById('editor-font-size-indicator');
-    const decreaseBtn = document.getElementById('editor-font-size-decrease-btn');
-    const increaseBtn = document.getElementById('editor-font-size-increase-btn');
-    const fontSize = appearance.get('fontSize');
-    if (indicator) indicator.textContent = `${fontSize}px`;
-    if (decreaseBtn) decreaseBtn.disabled = fontSize <= MIN_FONT_SIZE;
-    if (increaseBtn) increaseBtn.disabled = fontSize >= MAX_FONT_SIZE;
-}
+// The editor's font is this many px smaller than the synced preview font size
+const EDITOR_FONT_SIZE_OFFSET = 4;
 
 function editorFontSizePx(fontSize) {
     return Math.max(12, fontSize - EDITOR_FONT_SIZE_OFFSET);
 }
 
-// Theme, font size, fonts and toolbar density, synced across windows (see
-// appearance.js). Each effect is what this window does to show a value.
+// Synced prefs (appearance.js) and how this window shows them.
 const appearance = createAppearance({ invoke, listen, effects: {
     theme: applyThemeToDocument,
     fontSize: (fontSize) => {
@@ -234,7 +221,7 @@ const appearance = createAppearance({ invoke, listen, effects: {
         document.documentElement.style.setProperty('--editor-gutter-font-size', `${Math.max(11, editorFontSizePx(fontSize) - 1)}px`);
         if (editorView) editorView.requestMeasure();
 
-        updateFontSizeControls();
+        showFontSize('editor-', fontSize);
 
         if (typeof anchorLine === 'number') {
             requestAnimationFrame(() => scrollSync.programmatic(() => scrollEditorToLine(anchorLine)));
@@ -252,10 +239,6 @@ const appearance = createAppearance({ invoke, listen, effects: {
         if (editorView) editorView.requestMeasure();
     },
 } });
-
-function changeFontSize(delta) {
-    appearance.set('fontSize', appearance.get('fontSize') + delta);
-}
 
 function applyInspectorVisibility(visible) {
     const inspectorEl = document.getElementById('editor-inspector');
@@ -278,8 +261,7 @@ function toggleInspector() {
     if (!inspectorEl) return;
     const next = inspectorEl.hasAttribute('hidden');
     applyInspectorVisibility(next);
-    invoke('save_preference_key', { key: 'editor_inspector_visible', value: next })
-        .catch(err => console.error('Failed to save editor_inspector_visible preference:', err));
+    savePreference(invoke, 'editor_inspector_visible', next);
 }
 
 function scheduleInspectorUpdate() {
@@ -376,81 +358,43 @@ function updateInspector() {
     }
 }
 
-async function notifyPreviewEditorClosed() {
-    if (closeEventSent || !previewWindow || !currentFilePath) return;
-    closeEventSent = true;
-    try {
-        await invoke('broadcast_editor_window_closed', {
-            payload: {
-                preview_window: previewWindow,
-                file_path: currentFilePath,
-            }
-        });
-    } catch (err) {
-        closeEventSent = false;
-        console.error('Failed to broadcast editor close event:', err);
-    }
-}
-
 function applyLineNumberVisibility() {
-    const btn = document.getElementById('line-numbers-btn');
-    if (editorView) {
-        editorView.dispatch({
-            effects: gutterCompartment.reconfigure(
-                showLineNumbers ? [lineNumbers(), foldGutter()] : []
-            ),
-        });
-    }
-    if (btn) btn.classList.toggle('active', showLineNumbers);
+    editorView?.dispatch({ effects: gutterCompartment.reconfigure(gutterExtension()) });
+    document.getElementById('line-numbers-btn').classList.toggle('active', showLineNumbers);
 }
 
 function toggleLineNumbers() {
     showLineNumbers = !showLineNumbers;
     applyLineNumberVisibility();
-    invoke('save_preference_key', { key: 'show_line_numbers', value: showLineNumbers })
-        .catch(err => console.error('Failed to save show_line_numbers preference:', err));
+    savePreference(invoke, 'show_line_numbers', showLineNumbers);
 }
 
 function applyWordWrap() {
-    const wrapBtn = document.getElementById('wrap-btn');
-    if (editorView) {
-        editorView.dispatch({
-            effects: wrapCompartment.reconfigure(wordWrapEnabled ? EditorView.lineWrapping : []),
-        });
-    }
-    if (wrapBtn) wrapBtn.classList.toggle('active', wordWrapEnabled);
+    editorView?.dispatch({ effects: wrapCompartment.reconfigure(wrapExtension()) });
+    document.getElementById('wrap-btn').classList.toggle('active', wordWrapEnabled);
 }
 
 function toggleWordWrap() {
     wordWrapEnabled = !wordWrapEnabled;
     applyWordWrap();
-    invoke('save_preference_key', { key: 'word_wrap', value: wordWrapEnabled })
-        .catch(err => console.error('Failed to save word_wrap preference:', err));
+    savePreference(invoke, 'word_wrap', wordWrapEnabled);
 }
 
 function toggleVimMode() {
     vimModeEnabled = !vimModeEnabled;
     if (editorView) {
-        editorView.dispatch({
-            effects: vimCompartment.reconfigure(vimModeEnabled ? vim() : []),
-        });
+        editorView.dispatch({ effects: vimCompartment.reconfigure(vimExtension()) });
         editorView.focus();
     }
     updateStatus(vimModeEnabled ? 'Vim mode on' : 'Vim mode off');
-    invoke('save_preference_key', { key: 'editor_vim_mode', value: vimModeEnabled })
-        .catch(err => console.error('Failed to save editor_vim_mode preference:', err));
+    savePreference(invoke, 'editor_vim_mode', vimModeEnabled);
 }
 
 // === Status, buffer broadcast ====================================
 
-function updateStatus(status) {
-    const statusBadge = document.getElementById('editor-status-badge');
-    let tone = null;
-    if (/saved|loaded/i.test(status)) tone = 'success';
-    if (/modified/i.test(status)) tone = 'warning';
-    if (/changed/i.test(status)) tone = 'warning';
-    if (/error/i.test(status)) tone = 'warning';
-    setBadgeState(statusBadge, status, tone, false);
+/** `tone`: 'success', 'warning' or none (setBadgeState). */
+function updateStatus(status, tone) {
+    setBadgeState(document.getElementById('editor-status-badge'), status, tone);
 }
 
 /** Tell Rust when unsaved text appears or is gone. */
@@ -461,10 +405,9 @@ function reportUnsaved() {
     invoke('set_unsaved', { unsaved }).catch(err => console.error('Failed to report unsaved text:', err));
 }
 
-// Resolves to 'persisted' when the buffer is on disk (or there is no file),
-// 'failed' when the write failed. Callers that close the window must honor it.
-function saveEditor() {
-    return session ? session.save() : Promise.resolve('persisted');
+/** See save() in document-session.js; 'persisted' when there is no file. */
+function saveEditor(options) {
+    return session ? session.save(options) : Promise.resolve('persisted');
 }
 
 /**
@@ -499,8 +442,7 @@ function scheduleBufferBroadcast() {
 
 /**
  * Wrap the main selection in `before`/`after`; unwrap when the selection (or
- * its immediate surroundings) already carries the markers. Same semantics the
- * textarea-based toggleWrap had.
+ * its immediate surroundings) already carries the markers.
  */
 function cmToggleWrap(view, before, after) {
     if (!view) return;
@@ -586,11 +528,15 @@ async function insertPastedImage(view, blob) {
             selection: EditorSelection.cursor(range.from + 2),
         });
         view.focus();
-        updateStatus(`Image saved to ${rel}`);
+        updateStatus(`Image saved to ${rel}`, 'success');
     } catch (err) {
         console.error('Failed to paste image:', err);
-        updateStatus('Error pasting image');
+        updateStatus('Error pasting image', 'warning');
     }
+}
+
+function isUrlLike(text) {
+    return /^(https?|ftp):\/\/\S+$/i.test(text);
 }
 
 /** Paste image → save to assets/; paste URL over a non-empty selection → auto-link.
@@ -632,12 +578,10 @@ function getTopLineForEditor() {
 }
 
 /**
- * Scrollable height for percent-based sync. scrollPastEnd inflates
- * scrollHeight with virtual bottom padding so the last line can reach the
- * top; percentages must be computed against the content's real end or
- * "bottom of document" syncs the preview to ~80%. Can be <= 0 for documents
- * shorter than the viewport (which can still scroll past their end): callers
- * skip sync then, matching the old content-fits behavior.
+ * Scrollable height for percent-based sync, without scrollPastEnd's virtual
+ * bottom padding: counting that, the end of the document would sync the preview
+ * to ~80%. Can be <= 0 for documents shorter than the viewport; callers skip
+ * sync then.
  */
 function editorScrollableHeight() {
     const sd = editorView.scrollDOM;
@@ -662,7 +606,6 @@ const scrollSync = createScrollSync({
         topLine: getTopLineForEditor,
         topPercent() {
             const scrollableHeight = editorScrollableHeight();
-            // Content fits in viewport, no scroll sync needed
             if (scrollableHeight <= 0) return null;
             return Math.max(0, Math.min(1, editorView.scrollDOM.scrollTop / scrollableHeight));
         },
@@ -684,7 +627,6 @@ const scrollSync = createScrollSync({
 async function initialize() {
     // Get file path from initialization script
     currentFilePath = window.__INITIAL_FILE_PATH__;
-    previewWindow = window.__PREVIEW_WINDOW__;
     currentFileKind = kindFromPath(currentFilePath) || KIND_MARKDOWN;
 
     // Load preferences before the view exists so the first paint uses the
@@ -697,9 +639,8 @@ async function initialize() {
         applyInspectorVisibility(prefs.editor_inspector_visible === true);
     }
 
-    // Load file content into a fresh editor state.
     let initialDoc = '';
-    let loadStatus = 'Ready';
+    let loadStatus = ['Ready'];
     if (currentFilePath) {
         session = createDocumentSession({
             kind: currentFileKind,
@@ -711,29 +652,25 @@ async function initialize() {
                 setText: setBufferText,
             },
             clock: window,
-            onStatus: (status) => {
-                updateStatus(status);
+            onStatus: (status, tone) => {
+                updateStatus(status, tone);
                 reportUnsaved();
-            },
-            // Notify preview window to refresh (fire-and-forget; don't steal focus)
-            onWrite: () => {
-                if (previewWindow) invoke('refresh_preview', { window: previewWindow }).catch(() => {});
             },
         });
         try {
             initialDoc = await session.load();
-            loadStatus = 'Loaded';
+            loadStatus = ['Loaded', 'success'];
         } catch (err) {
             // Without the file's text there is nothing to edit, and saving
             // would replace the file: no session, and a read-only view.
             console.error('Failed to load file:', err);
             session = null;
             loadError = String(err);
-            loadStatus = 'Error loading file';
+            loadStatus = ['Error loading file', 'warning'];
         }
     }
     createEditorView(initialDoc);
-    updateStatus(loadStatus);
+    updateStatus(...loadStatus);
     applyLineNumberVisibility();
     applyWordWrap();
     // Open where the preview is. CodeMirror takes its first measurements in
@@ -744,12 +681,11 @@ async function initialize() {
 // Set up event listeners
 document.addEventListener('DOMContentLoaded', async () => {
   try {
-    localizeShortcutLabels(document);
+    showShortcuts(document, commands.hint);
     await initialize();
 
-    // Watch the file so external edits surface in the editor too (the preview
-    // already does this). The Rust CloseRequested handler unsubscribes this
-    // window's watcher on close.
+    // Watch the file so external edits show up here too. Rust stops the watcher
+    // when the window is destroyed.
     if (currentFilePath) {
         try {
             await invoke('start_file_watcher', {
@@ -769,8 +705,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         appWindow.close();
     });
 
-    document.getElementById('editor-font-size-decrease-btn').addEventListener('click', () => changeFontSize(-1));
-    document.getElementById('editor-font-size-increase-btn').addEventListener('click', () => changeFontSize(1));
+    document.getElementById('editor-font-size-decrease-btn').addEventListener('click', () => appearance.changeFontSize(-1));
+    document.getElementById('editor-font-size-increase-btn').addEventListener('click', () => appearance.changeFontSize(1));
     document.getElementById('line-numbers-btn').addEventListener('click', toggleLineNumbers);
     document.getElementById('wrap-btn').addEventListener('click', toggleWordWrap);
 
@@ -799,19 +735,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (closing) return;
         closing = true;
         try {
-            // An edit typed while the preview is being notified makes the
-            // session dirty again, so save until nothing is left to write.
-            for (;;) {
-                // Save failed (disk full, permission, file deleted): keep the
-                // window and the text unless the user gives them up.
-                const saved = (await saveEditor()) === 'persisted';
-                const answer = saved ? null : await invoke('ask_failed_save');
-                if (answer === 'retry') continue;
-                if (!saved && answer !== 'discard') return;
-                await notifyPreviewEditorClosed();
-                if (!saved || !session || !session.dirty) break;
-            }
-            appWindow.destroy();
+            const settled = await settleBeforeClose(session, (reason) => invoke('ask_unsaved_close', { reason }));
+            if (settled) appWindow.destroy();
         } finally {
             closing = false;
         }
@@ -937,7 +862,7 @@ async function printDocument() {
         await invoke('print_current_window');
     } catch (err) {
         console.error('Print failed:', err);
-        updateStatus('Error printing');
+        updateStatus('Error printing', 'warning');
     }
 }
 
@@ -946,10 +871,9 @@ async function printDocument() {
 async function exportHtml() {
     if ((await saveEditor()) !== 'persisted') return;
     try {
-        const windows = await invoke('get_all_windows');
-        const viewer = windows.find(w => w.label.startsWith('markdown-') && w.file_path === currentFilePath);
+        const viewer = await invoke('find_viewer', { path: currentFilePath });
         if (viewer) {
-            await emit(EVENT_EXPORT_REQUESTED, { window: viewer.label });
+            await emit(EVENT_EXPORT_REQUESTED, { window: viewer });
             return;
         }
         const saved = await invoke('save_html_export', {
@@ -958,10 +882,10 @@ async function exportHtml() {
             documentFontStack: resolveFontStack('document', appearance.get('documentFont')),
             rendered: [],
         });
-        if (saved) updateStatus('Export saved');
+        if (saved) updateStatus('Export saved', 'success');
     } catch (err) {
         console.error('HTML export failed:', err);
-        updateStatus('Error exporting');
+        updateStatus('Error exporting', 'warning');
     }
 }
 
@@ -980,7 +904,7 @@ function undoOrRedo(name, run) {
 // (Cmd+K Cmd+P); Insert Link binds to Cmd+Shift+U to avoid the 400ms
 // chord-timeout latency.
 const commands = createCommands([
-    { id: 'save',      keys: 'Mod+S',                                           label: 'Save',                   action: () => saveEditor() },
+    { id: 'save',      keys: 'Mod+S',                                           label: 'Save',                   action: () => saveEditor({ overwrite: true }) },
     { id: 'open',      keys: 'Mod+O',       menu: EVENT_MENU_OPEN,               label: 'Open File…',             action: () => invoke('open_file_in_new_window').catch(console.error) },
     { id: 'open-folder', keys: 'Mod+Shift+O', menu: EVENT_MENU_OPEN_FOLDER,      label: 'Open Folder…',           action: () => openFolder().catch(console.error) },
     { id: 'export-html', keys: 'Mod+Shift+E', menu: EVENT_MENU_EXPORT_HTML,      label: 'Export as HTML…',        action: () => exportHtml() },
@@ -1005,23 +929,11 @@ const commands = createCommands([
     { id: 'print',      keys: 'Mod+P',       native: true, menu: EVENT_MENU_PRINT, label: 'Print…', action: () => printDocument() },
     { id: 'new-window', keys: 'Mod+Shift+N', native: true, label: 'New Window', action: () => invoke('create_new_window_command').catch(console.error) },
     { id: 'new-file',   keys: 'Mod+N',       native: true, label: 'New File…',  action: () => invoke('create_new_markdown_file').catch(console.error) },
-    { id: 'theme-light',   label: 'Theme: Light',        action: () => appearance.set('theme', 'light') },
-    { id: 'theme-dark',    label: 'Theme: Dark',         action: () => appearance.set('theme', 'dark') },
-    { id: 'theme-drac',    label: 'Theme: Drac',         action: () => appearance.set('theme', 'drac') },
-    { id: 'font-size-inc', label: 'Text Size: Increase', action: () => changeFontSize(1) },
-    { id: 'font-size-dec', label: 'Text Size: Decrease', action: () => changeFontSize(-1) },
+    ...appearance.commands,
     // Not in the palette.
     { id: 'undo',    menu: EVENT_MENU_UNDO, action: () => undoOrRedo('undo', cmUndo) },
     { id: 'redo',    menu: EVENT_MENU_REDO, action: () => undoOrRedo('redo', cmRedo) },
-    { id: 'palette', keys: 'Mod+K Mod+P', menu: EVENT_MENU_COMMAND_PALETTE, action: () => openPalette() },
+    { id: 'palette', keys: 'Mod+K Mod+P', menu: EVENT_MENU_COMMAND_PALETTE, action: () => commandPalette.open() },
 ], { mac: IS_MAC, hasFocus: () => document.hasFocus() });
 
-function ensureCommandPalette() {
-    if (commandPalette) return commandPalette;
-    commandPalette = createCommandPalette(document.body, commands.paletteActions);
-    return commandPalette;
-}
-
-function openPalette() {
-    ensureCommandPalette().open();
-}
+const commandPalette = createCommandPalette(commands.paletteActions);

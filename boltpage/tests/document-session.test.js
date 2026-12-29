@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createDocumentSession } from '../src/document-session.js';
+import { createDocumentSession, settleBeforeClose } from '../src/document-session.js';
+import { fakeClock } from './support/fake-clock.js';
 
 const AUTOSAVE_MS = 700;
 
@@ -25,8 +26,7 @@ function harness({ kind = 'markdown', disk = '' } = {}) {
         failFormat: false,
         hold: { read: false, write: false, format: false },
         held: [],
-        now: 0,
-        timers: [],
+        clock: fakeClock(),
     };
 
     const maybeHold = (what) => (h.hold[what] ? new Promise((resolve) => h.held.push(resolve)) : null);
@@ -37,10 +37,7 @@ function harness({ kind = 'markdown', disk = '' } = {}) {
     };
 
     h.advance = async (ms) => {
-        h.now += ms;
-        const due = h.timers.filter((t) => t.at <= h.now);
-        h.timers = h.timers.filter((t) => t.at > h.now);
-        for (const t of due) t.fn();
+        h.clock.advance(ms);
         await settle();
     };
 
@@ -84,18 +81,11 @@ function harness({ kind = 'markdown', disk = '' } = {}) {
                 h.session.edited();
             },
         },
-        clock: {
-            setTimeout: (fn, ms) => {
-                const timer = { fn, at: h.now + ms };
-                h.timers.push(timer);
-                return timer;
-            },
-            clearTimeout: (timer) => {
-                h.timers = h.timers.filter((t) => t !== timer);
-            },
+        clock: h.clock,
+        onStatus: (label, tone) => {
+            h.statuses.push(label);
+            h.tone = tone;
         },
-        onStatus: (label) => h.statuses.push(label),
-        onWrite: () => h.statuses.push('(write)'),
     });
     return h;
 }
@@ -106,17 +96,18 @@ async function loaded(options) {
     return h;
 }
 
-// The editor window's close handler: destroy the window only when the save
-// says the buffer is on disk. Returns what the disk held at that moment.
-async function closeWindow(h) {
-    if ((await h.session.save()) !== 'persisted') return { destroyed: false };
-    return { destroyed: true, diskAtDestroy: h.disk };
+/** Close the window, giving `answers` to its questions one after the other.
+ *  Returns what was asked and what the disk held when the window went away. */
+async function closeWindow(h, ...answers) {
+    const asked = [];
+    const destroyed = await settleBeforeClose(h.session, async (reason) => {
+        asked.push(reason);
+        return answers.shift() ?? 'keep';
+    });
+    return { asked, destroyed, ...(destroyed && { diskAtDestroy: h.disk }) };
 }
 
 test('close during an in-flight save keeps edits typed after that save started', async () => {
-    // The bug: saveFile answered true ("deferred") to a save requested while
-    // another was in flight, so the close handler destroyed the window with
-    // the newer edits still only in the buffer.
     const h = await loaded({ disk: 'one' });
     h.hold.write = true;
     h.type('one two');
@@ -160,7 +151,7 @@ test('an edit marks the buffer dirty and a save clears it', async () => {
     assert.equal(await h.session.save(), 'persisted');
     assert.equal(h.disk, 'abc');
     assert.equal(h.session.dirty, false);
-    assert.deepEqual(h.statuses, ['Modified', 'Saved', '(write)']);
+    assert.deepEqual(h.statuses, ['Modified', 'Saved']);
 });
 
 test('saving a clean buffer writes nothing', async () => {
@@ -226,7 +217,7 @@ test('edits during an autosave write are left to the debounce', async () => {
     assert.equal(h.disk, 'a');
     assert.equal(h.session.dirty, true);
     assert.equal(h.held.length, 0); // no immediate second write
-    assert.equal(h.statuses.at(-2), 'Modified');
+    assert.equal(h.statuses.at(-1), 'Modified');
 
     h.hold.write = false;
     await h.advance(AUTOSAVE_MS);
@@ -254,10 +245,10 @@ test('a failed write resolves to failed and keeps the buffer dirty', async () =>
     const h = await loaded({ disk: 'a' });
     h.type('ab');
     h.failWrites = true;
-    assert.deepEqual(await closeWindow(h), { destroyed: false });
+    assert.deepEqual(await closeWindow(h, 'keep'), { asked: ['failed'], destroyed: false });
     assert.equal(h.session.dirty, true);
     assert.equal(h.disk, 'a');
-    assert.equal(h.statuses.at(-1), 'Error saving');
+    assert.deepEqual([h.statuses.at(-1), h.tone], ['Error saving', 'warning']);
 
     h.failWrites = false;
     assert.equal(await h.session.save(), 'persisted');
@@ -300,10 +291,10 @@ test('an external change on a clean buffer reloads it', async () => {
     await h.session.externalChange();
     assert.equal(h.text, 'x\ny');
     assert.deepEqual(h.replacements, ['reload']);
-    assert.deepEqual(h.statuses, ['Reloaded']);
+    assert.deepEqual([h.statuses, h.tone], [['Reloaded'], 'success']);
     assert.equal(h.session.eol, 'CRLF');
     assert.equal(h.session.dirty, false);
-    assert.equal(h.timers.length, 0); // the reload is not an edit to autosave
+    assert.equal(h.clock.pending, 0); // the reload is not an edit to autosave
 });
 
 test('an external change on a dirty buffer keeps the edits and warns once', async () => {
@@ -316,9 +307,69 @@ test('an external change on a dirty buffer keeps the edits and warns once', asyn
     assert.equal(h.session.dirty, true);
     assert.deepEqual(h.statuses, ['Modified', 'File changed on disk']);
 
-    // Last writer wins: the next save overwrites the external content.
-    assert.equal(await h.session.save(), 'persisted');
+    // Only a save that says so replaces the other program's text.
+    assert.equal(await h.session.save(), 'conflict');
+    assert.equal(h.disk, 'theirs');
+    assert.equal(await h.session.save({ overwrite: true }), 'persisted');
     assert.equal(h.disk, 'mine');
+});
+
+test('autosave leaves a file alone that changed under unsaved edits, until it is overwritten', async () => {
+    const h = await loaded({ disk: 'a' });
+    h.type('mine');
+    h.disk = 'theirs';
+    await h.session.externalChange();
+    await h.advance(AUTOSAVE_MS);
+    h.type('mine too');
+    await h.advance(AUTOSAVE_MS);
+    assert.equal(h.disk, 'theirs');
+    assert.equal(h.statuses.at(-1), 'File changed on disk');
+
+    await h.session.save({ overwrite: true });
+    h.type('mine again');
+    await h.advance(AUTOSAVE_MS);
+    assert.equal(h.disk, 'mine again');
+});
+
+test('closing asks before it overwrites or drops anything', async () => {
+    const conflicted = async () => {
+        const h = await loaded({ disk: 'a' });
+        h.type('mine');
+        h.disk = 'theirs';
+        await h.session.externalChange();
+        return h;
+    };
+    assert.deepEqual(await closeWindow(await conflicted(), 'keep'),
+        { asked: ['conflict'], destroyed: false });
+    assert.deepEqual(await closeWindow(await conflicted(), 'discard'),
+        { asked: ['conflict'], destroyed: true, diskAtDestroy: 'theirs' });
+    assert.deepEqual(await closeWindow(await conflicted(), 'retry'),
+        { asked: ['conflict'], destroyed: true, diskAtDestroy: 'mine' });
+
+    const failing = await loaded({ disk: 'a' });
+    failing.type('mine');
+    failing.failWrites = true;
+    assert.deepEqual(await closeWindow(failing, 'retry', 'discard'),
+        { asked: ['failed', 'failed'], destroyed: true, diskAtDestroy: 'a' });
+
+    // Trying a failed save again is no leave to overwrite a change that
+    // arrived while the question was open.
+    const both = await loaded({ disk: 'a' });
+    both.type('mine');
+    both.failWrites = true;
+    const reasons = [];
+    const gone = await settleBeforeClose(both.session, async (reason) => {
+        reasons.push(reason);
+        if (reason === 'conflict') return 'keep';
+        both.failWrites = false;
+        both.disk = 'theirs';
+        await both.session.externalChange();
+        return 'retry';
+    });
+    assert.deepEqual({ reasons, gone, disk: both.disk },
+        { reasons: ['failed', 'conflict'], gone: false, disk: 'theirs' });
+
+    assert.equal(await settleBeforeClose(null, () => assert.fail('nothing to ask')), true);
 });
 
 test('an external change that cannot be read is ignored', async () => {
@@ -377,7 +428,7 @@ test('a JSON document is formatted on load and on save', async () => {
     assert.equal(h.text, h.disk);
     assert.deepEqual(h.replacements, ['format']);
     assert.equal(h.session.dirty, false);
-    assert.equal(h.timers.length, 0); // the rewrite is not an edit to autosave
+    assert.equal(h.clock.pending, 0); // the rewrite is not an edit to autosave
 });
 
 test('JSON that does not parse is saved as typed', async () => {

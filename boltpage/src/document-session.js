@@ -2,22 +2,10 @@
 // dirty flag, serialized saves, the autosave timer, save-echo suppression,
 // EOL round-trip and JSON normalization. No CodeMirror, DOM or Tauri in here;
 // the window passes those in.
-//
-// How a window uses it:
-//   const session = createDocumentSession({ kind, read, write, formatJson,
-//                                           buffer, clock, onStatus, onWrite });
-//   const doc = await session.load();   // text for the initial editor state
-//   session.edited();                   // from the editor's change listener
-//   await session.save();               // Cmd+S, and before closing the window
-//   session.externalChange();           // from the file watcher event
-//   session.dirty, session.eol          // for the UI
-//
-// save() resolves to 'persisted' only when the buffer text is on disk, else to
-// 'failed'. A window may be destroyed only after 'persisted'.
 
 import { KIND_JSON } from './constants.js';
 
-const AUTOSAVE_DELAY_MS = 700; // Slightly longer debounce for smoother typing
+const AUTOSAVE_DELAY_MS = 700;
 
 const BYTE_ORDER_MARK = '\uFEFF';
 
@@ -34,10 +22,9 @@ function bufferText(raw) {
  * @param {(content: string) => Promise<string>} deps.formatJson - rejects on invalid JSON
  * @param {{getText: () => string, setText: (text: string, why: 'format'|'reload') => void}} deps.buffer
  * @param {{setTimeout: Function, clearTimeout: Function}} deps.clock
- * @param {(label: string) => void} deps.onStatus - status badge text
- * @param {() => void} deps.onWrite - a write reached the disk
+ * @param {(label: string, tone: 'success'|'warning') => void} deps.onStatus - status badge
  */
-export function createDocumentSession({ kind, read, write, formatJson, buffer, clock, onStatus, onWrite }) {
+export function createDocumentSession({ kind, read, write, formatJson, buffer, clock, onStatus }) {
     // Called unbound so the browser's own timer functions can be passed as-is.
     const { setTimeout: startTimer, clearTimeout: stopTimer } = clock;
 
@@ -64,6 +51,9 @@ export function createDocumentSession({ kind, read, write, formatJson, buffer, c
     // saves run side by side, so a read can come back out of date.
     let writes = 0;
     let changeEvents = 0;
+    // Another program changed the file under unsaved edits. Nothing is written
+    // until a save says to overwrite it.
+    let conflict = false;
 
     function replaceBuffer(text, why) {
         replacing = true;
@@ -74,8 +64,14 @@ export function createDocumentSession({ kind, read, write, formatJson, buffer, c
         }
     }
 
-    function scheduleAutosave() {
+    function stopAutosave() {
         if (autosaveTimer) stopTimer(autosaveTimer);
+        autosaveTimer = null;
+    }
+
+    function scheduleAutosave() {
+        stopAutosave();
+        if (conflict) return;
         autosaveTimer = startTimer(() => {
             autosaveTimer = null;
             if (flushing) autosaveDue = true;
@@ -123,10 +119,8 @@ export function createDocumentSession({ kind, read, write, formatJson, buffer, c
         }).join('');
     }
 
-    /**
-     * Normalize raw file content for the buffer. The buffer is kept
-     * LF-normalized; the line ends on disk are re-applied on save.
-     */
+    /** Note `raw` as the disk state and return the buffer text: JSON
+     *  pretty-printed, or as it is when it does not parse. */
     async function ingest(raw) {
         const normalized = remember(raw);
         if (kind !== KIND_JSON) return normalized;
@@ -147,7 +141,7 @@ export function createDocumentSession({ kind, read, write, formatJson, buffer, c
         if (replacing) return false;
         if (!dirty) {
             dirty = true;
-            onStatus('Modified');
+            onStatus('Modified', 'warning');
         }
         scheduleAutosave();
         return true;
@@ -178,19 +172,18 @@ export function createDocumentSession({ kind, read, write, formatJson, buffer, c
             const encoded = encode(content);
             await write(encoded);
             writes++;
+            conflict = false;
             remember(encoded);
         } catch (err) {
             // REASON: any write failure means the same thing here - not on disk.
             console.error('Failed to save file:', err);
-            onStatus('Error saving');
+            onStatus('Error saving', 'warning');
             return false;
         }
-        // Only clear the dirty flag when the buffer still matches what we
-        // wrote; edits that landed during the write keep it set so the next
-        // save persists them instead of seeing a falsely-clean buffer.
+        // Edits that landed during the write keep the buffer dirty.
         dirty = buffer.getText() !== content;
-        onStatus(dirty ? 'Modified' : 'Saved');
-        onWrite();
+        if (dirty) onStatus('Modified', 'warning');
+        else onStatus('Saved', 'success');
         return true;
     }
 
@@ -218,27 +211,30 @@ export function createDocumentSession({ kind, read, write, formatJson, buffer, c
 
     /**
      * Resolves to 'persisted' once the buffer text is on disk (or was already),
-     * or to 'failed' when a write failed. A call made while a flush is in
-     * flight resolves only after the buffer as it is now has been written too.
+     * to 'failed' when a write failed, or to 'conflict' when another program
+     * changed the file, which only `overwrite` replaces. A call made while a
+     * flush is in flight resolves only after the buffer as it is now has been
+     * written too.
      */
-    function save() {
-        if (autosaveTimer) {
-            stopTimer(autosaveTimer);
-            autosaveTimer = null;
-        }
+    function save({ overwrite = false } = {}) {
+        stopAutosave();
         if (!flushing && !dirty) return Promise.resolve('persisted');
+        if (conflict && !overwrite) return Promise.resolve('conflict');
         awaited = true;
         if (!flushing) flushing = flush();
         return flushing;
     }
 
+    function reportConflict() {
+        conflict = true;
+        stopAutosave();
+        onStatus('File changed on disk', 'warning');
+    }
+
     /**
-     * The watched file changed on disk. Distinguish three cases:
-     * - our own save echo / no-op rewrite (disk matches diskText): ignore;
-     * - clean buffer: reload from disk;
-     * - dirty buffer: keep the user's edits, surface a persistent warning.
-     *   Autosave still wins on the next write (deliberate last-writer-wins, but
-     *   visible instead of a silent clobber).
+     * The watched file changed on disk. Our own save echo changes nothing; a
+     * clean buffer reloads; a dirty one keeps the user's edits, and autosave
+     * stops until a save overwrites the file.
      */
     async function externalChange() {
         const event = ++changeEvents;
@@ -260,17 +256,17 @@ export function createDocumentSession({ kind, read, write, formatJson, buffer, c
         if (bufferText(raw) === diskText) return;
         if (dirty) {
             remember(raw);
-            onStatus('File changed on disk');
+            reportConflict();
             return;
         }
         const text = await ingest(raw);
         if (diskText !== bufferText(raw)) return; // changed again meanwhile
         if (dirty) {
-            onStatus('File changed on disk');
+            reportConflict();
             return;
         }
         replaceBuffer(text, 'reload');
-        onStatus('Reloaded');
+        onStatus('Reloaded', 'success');
     }
 
     return {
@@ -285,4 +281,22 @@ export function createDocumentSession({ kind, read, write, formatJson, buffer, c
             return eol;
         },
     };
+}
+
+/**
+ * Save before the window closes, asking the user when that cannot be done.
+ * `ask` gets the reason ('failed' or 'conflict') and resolves to 'retry' (save
+ * again, over the other program's change if there is one), 'discard' or
+ * 'keep'. Resolves to whether the window may go. `session` is null in an
+ * editor without a file to save.
+ */
+export async function settleBeforeClose(session, ask) {
+    let overwrite = false;
+    for (;;) {
+        const result = session ? await session.save({ overwrite }) : 'persisted';
+        if (result === 'persisted') return true;
+        const answer = await ask(result);
+        if (answer !== 'retry') return answer === 'discard';
+        if (result === 'conflict') overwrite = true;
+    }
 }

@@ -1,9 +1,6 @@
 // Docked find bar shared by the preview (main.js) and editor (editor.js) windows.
 //
-// The bar owns its markup, the query/toggle state, the type debounce, the
-// Enter / Shift+Enter / Escape keys, the count text, focus return and the
-// optional replace row. What "searching" means belongs to the window, which
-// passes an adapter:
+// The window passes an adapter that says what searching means:
 //
 //   available()             -> false while the window cannot be searched
 //                              (no file, a PDF); the bar then stays closed.
@@ -11,8 +8,7 @@
 //                              options: { matchCase, wholeWord, keepPosition }.
 //                              Without keepPosition the first match becomes
 //                              current and is scrolled to; with it nothing
-//                              moves (re-run after a change, use-selection
-//                              unless jumpToSelection).
+//                              moves.
 //   step(direction)         -> index of the current match, or -1. 1 and -1 move
 //                              to the next / previous match and wrap; 0 moves
 //                              nothing and only reports.
@@ -26,15 +22,9 @@
 //   focus()                 -> optional; take focus when the bar closes. Without
 //                              it focus returns to whatever had it on open.
 //
-// Usage:
-//   const findBar = createFindBar({ document, parent: slotElement, adapter });
-//   findBar.open();            // Cmd+F; open('text') pre-fills instead of the selection
-//   findBar.contentChanged();  // after the searched content changed
-//
-// The DOM is built on first use through the document passed in, so the module
-// loads in plain Node and the slot stays empty until the bar is needed.
+// The DOM is built on first use, so the slot stays empty until the bar is
+// needed.
 
-// Debounce window for find-as-you-type
 const FIND_TYPE_DEBOUNCE_MS = 80;
 
 export function createFindBar({ document, parent, adapter, timers = globalThis }) {

@@ -11,6 +11,7 @@ use tauri_plugin_dialog::{
     DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
 };
 
+use crate::io::off_main_thread;
 use crate::AppState;
 
 #[derive(Default)]
@@ -121,37 +122,65 @@ pub(crate) fn set_unsaved(app: AppHandle, window: tauri::Window, unsaved: bool) 
         .set_unsaved(window.label(), unsaved);
 }
 
-/// What to do with an editor whose text could not be saved.
+/// Why a closing editor still holds unsaved text.
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Unsaved {
+    /// Writing the file failed.
+    Failed,
+    /// Another program changed the file meanwhile.
+    Conflict,
+}
+
+impl Unsaved {
+    const DISCARD: &'static str = "Discard Changes";
+    const KEEP: &'static str = "Keep Editing";
+
+    fn question(self, name: &str) -> String {
+        match self {
+            Self::Failed => format!(
+                "“{name}” could not be saved. Closing it discards the changes that are not on disk."
+            ),
+            Self::Conflict => format!(
+                "Another program changed “{name}”. Overwriting it with your text drops that change; closing without saving drops yours."
+            ),
+        }
+    }
+
+    fn save_label(self) -> &'static str {
+        match self {
+            Self::Failed => "Try Again",
+            Self::Conflict => "Overwrite",
+        }
+    }
+
+    /// Only a click on Discard Changes may give the text up.
+    fn choice(self, answer: &MessageDialogResult) -> CloseChoice {
+        match answer {
+            MessageDialogResult::Custom(label) if label == self.save_label() => CloseChoice::Retry,
+            MessageDialogResult::Custom(label) if label == Self::DISCARD => CloseChoice::Discard,
+            _ => CloseChoice::Keep,
+        }
+    }
+}
+
+/// What to do with a closing editor that holds unsaved text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum FailedSave {
+pub(crate) enum CloseChoice {
     Retry,
     Discard,
     Keep,
 }
 
-impl FailedSave {
-    const RETRY: &'static str = "Try Again";
-    const DISCARD: &'static str = "Discard Changes";
-    const KEEP: &'static str = "Keep Editing";
-
-    /// Only a click on Discard Changes may give the text up.
-    fn from_answer(answer: &MessageDialogResult) -> Self {
-        match answer {
-            MessageDialogResult::Custom(label) if label == Self::RETRY => Self::Retry,
-            MessageDialogResult::Custom(label) if label == Self::DISCARD => Self::Discard,
-            _ => Self::Keep,
-        }
-    }
-}
-
-/// Ask what to do with an editor that is closing and whose text could not be
-/// saved. Keeping it calls off a waiting quit.
+/// Ask what to do with an editor that is closing with unsaved text. Keeping it
+/// calls off a waiting quit.
 #[tauri::command]
-pub(crate) async fn ask_failed_save(
+pub(crate) async fn ask_unsaved_close(
     app: AppHandle,
     window: tauri::WebviewWindow,
-) -> Result<FailedSave, String> {
+    reason: Unsaved,
+) -> Result<CloseChoice, String> {
     let state = app.state::<AppState>();
     let name = state
         .windows
@@ -164,24 +193,20 @@ pub(crate) async fn ask_failed_save(
     let _ = window.set_focus();
     let dialog = app
         .dialog()
-        .message(format!(
-            "“{name}” could not be saved. Closing it discards the changes that are not on disk."
-        ))
+        .message(reason.question(&name))
         .title("Close without saving?")
         .kind(MessageDialogKind::Warning)
         // Return presses the first button, and a dialog closed without an
         // answer counts as the last one.
         .buttons(MessageDialogButtons::YesNoCancelCustom(
-            FailedSave::RETRY.to_string(),
-            FailedSave::DISCARD.to_string(),
-            FailedSave::KEEP.to_string(),
+            reason.save_label().to_string(),
+            Unsaved::DISCARD.to_string(),
+            Unsaved::KEEP.to_string(),
         ))
         .parent(&window);
-    let answer = tauri::async_runtime::spawn_blocking(move || dialog.blocking_show_with_result())
-        .await
-        .map_err(|e| format!("Join error: {e}"))?;
-    let choice = FailedSave::from_answer(&answer);
-    if choice == FailedSave::Keep {
+    let answer = off_main_thread(move || Ok(dialog.blocking_show_with_result())).await?;
+    let choice = reason.choice(&answer);
+    if choice == CloseChoice::Keep {
         state.quit.cancel();
     }
     Ok(choice)
@@ -225,18 +250,24 @@ mod tests {
 
     #[test]
     fn only_discard_changes_gives_the_text_up() {
-        let answer =
-            |label: &str| FailedSave::from_answer(&MessageDialogResult::Custom(label.to_string()));
-        assert_eq!(answer("Try Again"), FailedSave::Retry);
-        assert_eq!(answer("Discard Changes"), FailedSave::Discard);
-        assert_eq!(answer("Keep Editing"), FailedSave::Keep);
+        let answer = |reason: Unsaved, label: &str| {
+            reason.choice(&MessageDialogResult::Custom(label.to_string()))
+        };
+        for (reason, save) in [
+            (Unsaved::Failed, "Try Again"),
+            (Unsaved::Conflict, "Overwrite"),
+        ] {
+            assert_eq!(answer(reason, save), CloseChoice::Retry);
+            assert_eq!(answer(reason, "Discard Changes"), CloseChoice::Discard);
+            assert_eq!(answer(reason, "Keep Editing"), CloseChoice::Keep);
+        }
         for unlabelled in [
             MessageDialogResult::Cancel,
             MessageDialogResult::No,
             MessageDialogResult::Yes,
             MessageDialogResult::Ok,
         ] {
-            assert_eq!(FailedSave::from_answer(&unlabelled), FailedSave::Keep);
+            assert_eq!(Unsaved::Failed.choice(&unlabelled), CloseChoice::Keep);
         }
     }
 }

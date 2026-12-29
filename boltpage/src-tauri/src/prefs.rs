@@ -1,7 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::Path;
-use std::time::UNIX_EPOCH;
 use tauri::AppHandle;
 use tauri_plugin_store::StoreExt;
 use tokio::sync::Mutex;
@@ -16,15 +14,14 @@ use crate::constants::MAX_RECENT_FILES;
 #[serde(default)]
 pub(crate) struct AppPreferences {
     pub theme: String,
-    pub window_width: u32,
-    pub window_height: u32,
+    pub window_width: Option<u32>,
+    pub window_height: Option<u32>,
     pub editor_window_width: Option<u32>,
     pub editor_window_height: Option<u32>,
     pub font_size: Option<u16>,
     pub word_wrap: Option<bool>,
     pub show_line_numbers: Option<bool>,
     pub toc_visible: Option<bool>,
-    pub cli_setup_prompted: Option<bool>,
     pub toolbar_density: Option<String>,
     pub editor_inspector_visible: Option<bool>,
     pub recent_files: Option<Vec<String>>,
@@ -37,15 +34,14 @@ impl Default for AppPreferences {
     fn default() -> Self {
         Self {
             theme: "drac".to_string(),
-            window_width: 900,
-            window_height: 800,
+            window_width: None,
+            window_height: None,
             editor_window_width: None,
             editor_window_height: None,
             font_size: None,
             word_wrap: None,
             show_line_numbers: None,
             toc_visible: None,
-            cli_setup_prompted: None,
             toolbar_density: None,
             editor_inspector_visible: None,
             recent_files: None,
@@ -58,21 +54,22 @@ impl Default for AppPreferences {
 
 type PrefMap = serde_json::Map<String, serde_json::Value>;
 
-/// Serializes read-modify-write cycles on the preference store so concurrent
-/// saves cannot overwrite each other. Private: update() is the only taker.
+/// Held by update() only.
 static PREF_LOCK: Mutex<()> = Mutex::const_new(());
 
 /// Keys the path grants trust: a known recent is granted on open, a session
 /// file on restore and the workspace folder on read. Only Rust code that saw
 /// the user's pick writes them, so the webview cannot grant itself a path.
-const RUST_ONLY_KEYS: &[&str] = &["recent_files", "session_files", "workspace_folder"];
+const RUST_ONLY_KEYS: &[&str] = &[RECENT_FILES, SESSION_FILES, WORKSPACE_FOLDER];
+pub(crate) const RECENT_FILES: &str = "recent_files";
+const SESSION_FILES: &str = "session_files";
+pub(crate) const WORKSPACE_FOLDER: &str = "workspace_folder";
 
 fn webview_may_set(key: &str) -> bool {
     !RUST_ONLY_KEYS.contains(&key)
 }
 
-/// The stored preferences map. None when the store is unreachable or holds
-/// no map yet (the store may legally hold a partial map).
+/// The stored preferences map; None when the store is unreachable or empty.
 fn load_map(app: &AppHandle) -> Option<PrefMap> {
     let store = app.store(".boltpage.dat").ok()?;
     store
@@ -82,7 +79,7 @@ fn load_map(app: &AppHandle) -> Option<PrefMap> {
 
 /// The one read-modify-write entry: holds PREF_LOCK while it loads the map,
 /// applies `change` and saves, so concurrent writers cannot lose each other's
-/// keys. Used by both JS (via save_preference_key) and internal Rust code.
+/// keys.
 pub(crate) async fn update(
     app: &AppHandle,
     change: impl FnOnce(&mut PrefMap),
@@ -122,26 +119,26 @@ fn string_list(map: &PrefMap, key: &str) -> Vec<String> {
 /// Record `path` at the head of the recent-files list (most-recent first),
 /// deduplicated and capped at MAX_RECENT_FILES.
 pub(crate) fn push_recent(map: &mut PrefMap, path: &str) {
-    let mut vec = string_list(map, "recent_files");
+    let mut vec = string_list(map, RECENT_FILES);
     vec.retain(|p| p != path);
     vec.insert(0, path.to_string());
     vec.truncate(MAX_RECENT_FILES);
-    map.insert("recent_files".into(), vec.into());
+    map.insert(RECENT_FILES.into(), vec.into());
 }
 
-/// Push `path` to the end of the ordered session list ("session_files"),
+/// Push `path` to the end of the ordered session list (SESSION_FILES),
 /// removing an earlier occurrence first. Order is preserved for session restore.
 pub(crate) fn session_add(map: &mut PrefMap, path: &str) {
-    let mut vec = string_list(map, "session_files");
+    let mut vec = string_list(map, SESSION_FILES);
     vec.retain(|p| p != path);
     vec.push(path.to_string());
-    map.insert("session_files".into(), vec.into());
+    map.insert(SESSION_FILES.into(), vec.into());
 }
 
 pub(crate) fn session_remove(map: &mut PrefMap, path: &str) {
-    let mut vec = string_list(map, "session_files");
+    let mut vec = string_list(map, SESSION_FILES);
     vec.retain(|p| p != path);
-    map.insert("session_files".into(), vec.into());
+    map.insert(SESSION_FILES.into(), vec.into());
 }
 
 /// Remember the last size of a preview window, or of an editor window.
@@ -184,23 +181,17 @@ pub(crate) async fn save_preference_key(
     save_preference_key_inner(&app, &key, value).await
 }
 
-#[tauri::command]
-pub(crate) async fn mark_cli_setup_declined(app: AppHandle) -> Result<(), String> {
-    save_preference_key_inner(&app, "cli_setup_prompted", serde_json::Value::Bool(true)).await
-}
-
-/// Raw recent-files list, most-recent first. Dead paths are NOT filtered here;
-/// call sites decide (menu and get_recent_files filter, validation does not).
+/// Recent files, most recent first. Some may no longer exist.
 pub(crate) fn read_recent_paths(app: &AppHandle) -> Vec<String> {
     load_map(app)
-        .map(|map| string_list(&map, "recent_files"))
+        .map(|map| string_list(&map, RECENT_FILES))
         .unwrap_or_default()
 }
 
 /// Ordered list of files that were open in preview windows (session restore).
 pub(crate) fn read_session_paths(app: &AppHandle) -> Vec<String> {
     load_map(app)
-        .map(|map| string_list(&map, "session_files"))
+        .map(|map| string_list(&map, SESSION_FILES))
         .unwrap_or_default()
 }
 
@@ -215,42 +206,37 @@ pub(crate) struct RecentFile {
     pub path: String,
     pub display_name: String,
     pub directory: String,
-    pub modified_ts: Option<u64>,
+}
+
+impl RecentFile {
+    fn new(path: String) -> Self {
+        let p = Path::new(&path);
+        Self {
+            display_name: p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.clone()),
+            directory: p
+                .parent()
+                .map(|d| d.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            path,
+        }
+    }
+}
+
+/// The recent files that still exist, most recent first.
+pub(crate) fn recent_files(app: &AppHandle) -> Vec<RecentFile> {
+    read_recent_paths(app)
+        .into_iter()
+        .filter(|path| Path::new(path).exists())
+        .map(RecentFile::new)
+        .collect()
 }
 
 #[tauri::command]
 pub(crate) async fn get_recent_files(app: AppHandle) -> Result<Vec<RecentFile>, String> {
-    let paths = read_recent_paths(&app);
-
-    let mut out: Vec<RecentFile> = Vec::with_capacity(paths.len());
-    for raw in paths {
-        let p = Path::new(&raw);
-        if !p.exists() {
-            continue;
-        }
-        let display_name = p
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| raw.clone());
-        let directory = p
-            .parent()
-            .map(|d| d.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let modified_ts = fs::metadata(p)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs());
-        out.push(RecentFile {
-            path: raw,
-            display_name,
-            directory,
-            modified_ts,
-        });
-    }
-
-    Ok(out)
+    Ok(recent_files(&app))
 }
 
 #[cfg(test)]
@@ -343,5 +329,32 @@ mod tests {
 
         assert_eq!(m["recent_files"], json!(["/a.md"]));
         assert_eq!(m["session_files"], json!(["/a.md"]));
+    }
+
+    #[test]
+    fn app_preferences_deserialize_toc_visibility() {
+        let prefs: AppPreferences = serde_json::from_value(serde_json::json!({
+            "theme": "drac",
+            "window_width": 900,
+            "window_height": 800,
+            "toc_visible": false
+        }))
+        .unwrap();
+
+        assert_eq!(prefs.toc_visible, Some(false));
+    }
+
+    /// A partial map keeps the keys it has; the rest get defaults.
+    #[test]
+    fn app_preferences_deserialize_partial_map_keeps_known_keys() {
+        let prefs: AppPreferences = serde_json::from_value(serde_json::json!({
+            "theme": "light",
+            "font_size": 20
+        }))
+        .unwrap();
+
+        assert_eq!(prefs.theme, "light");
+        assert_eq!(prefs.font_size, Some(20));
+        assert_eq!(prefs.window_width, None);
     }
 }

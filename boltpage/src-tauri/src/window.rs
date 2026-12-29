@@ -1,33 +1,38 @@
+use markrust_core::Kind;
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use crate::constants::{
-    EVENT_MENU_PRINT, WINDOW_PREFIX_EDITOR, WINDOW_PREFIX_FILE, WINDOW_PREFIX_MARKDOWN,
+    EVENT_EDITOR_WINDOW_CLOSED, EVENT_MENU_PRINT, WINDOW_PREFIX_EDITOR, WINDOW_PREFIX_FILE,
+    WINDOW_PREFIX_MARKDOWN,
 };
-use crate::io;
+use crate::io::{off_main_thread, pick_save_path};
 use crate::launch_gate::ShowDecision;
 use crate::menu;
+use crate::paths::{canonical_or_raw, create_empty_file, pathbuf_to_string};
 use crate::prefs::{self, AppPreferences};
 use crate::registry::{self, Change};
 use crate::watchers;
-use crate::AppState;
+use crate::workspace::{PDF_EXTENSION, WORKSPACE_EXTENSIONS};
+use crate::{AppState, QUITTING};
 
 // --- Label helpers ---
 
-pub(crate) fn is_preview_window_label(label: &str) -> bool {
+fn is_preview_window_label(label: &str) -> bool {
     label.starts_with(WINDOW_PREFIX_MARKDOWN)
 }
 
-pub(crate) fn is_editor_window_label(label: &str) -> bool {
+fn is_editor_window_label(label: &str) -> bool {
     label.starts_with(WINDOW_PREFIX_EDITOR)
 }
 
 // --- Registry transitions ---
 
 /// A change to which file a window shows.
-pub(crate) enum Transition<'a> {
+enum Transition<'a> {
     /// The window was built for the entry `Registry::open_viewer` reserved
     /// (an empty change for a blank window). `recent` is false for session
     /// restore, which reopens files without the user asking for them.
@@ -40,12 +45,12 @@ pub(crate) enum Transition<'a> {
     Closed { keep_session: bool },
 }
 
-/// Canonicalize a path for the recents list. Falls back to the raw string if
-/// the file does not yet exist.
-fn normalize_path(path: &str) -> String {
-    fs::canonicalize(path)
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|_| path.to_string())
+/// Record `path` as the most recent file and refresh the Open Recent menu.
+async fn push_to_recents(app: &AppHandle, path: &str) -> Result<(), String> {
+    let canonical = canonical_or_raw(path);
+    prefs::update(app, |map| prefs::push_recent(map, &canonical)).await?;
+    let _ = menu::rebuild_app_menu(app);
+    Ok(())
 }
 
 /// Title of a viewer window showing `path`.
@@ -56,18 +61,16 @@ fn viewer_title(path: &Path) -> String {
     }
 }
 
-/// Every change to which file a window shows goes through here: the registry
-/// records it, and the path grant, saved session, recents, file watcher and
-/// menu follow from what it reports.
-pub(crate) async fn apply_transition(
+/// Apply what follows when a viewer gets a file or a window goes away: path
+/// grant, saved session, recents, file watcher and menu.
+async fn apply_transition(
     app: &AppHandle,
     label: &str,
     transition: Transition<'_>,
 ) -> Result<(), String> {
     let state = app.state::<AppState>();
     let (change, recent, keep_session) = match transition {
-        // Window creation is reached only from trusted entry points (CLI,
-        // Launch Services, recents menu, save dialog), so the file is granted.
+        // The path never comes from the webview here, so the file is granted.
         Transition::Opened { change, recent } => {
             if let Some(path) = &change.shown {
                 state.grants.grant_path(path);
@@ -79,10 +82,10 @@ pub(crate) async fn apply_transition(
         // allowed, or be a known recent.
         Transition::Switch(path) => {
             if state.grants.authorize(path).is_err() {
-                let canonical = normalize_path(path);
+                let canonical = canonical_or_raw(path);
                 let known_recent = prefs::read_recent_paths(app)
                     .iter()
-                    .any(|r| normalize_path(r) == canonical);
+                    .any(|r| canonical_or_raw(r) == canonical);
                 if !known_recent {
                     return Err("Access denied: path not authorized".to_string());
                 }
@@ -117,7 +120,7 @@ pub(crate) async fn apply_transition(
             if let Some(path) = &change.shown {
                 prefs::session_add(map, path);
                 if recent {
-                    prefs::push_recent(map, &normalize_path(path));
+                    prefs::push_recent(map, &canonical_or_raw(path));
                 }
             }
         })
@@ -131,27 +134,23 @@ pub(crate) async fn apply_transition(
 
 // --- Size helpers ---
 
-fn is_reasonable_window_size(
-    width: u32,
-    height: u32,
-    default_width: u32,
-    default_height: u32,
-) -> bool {
-    width > 200
-        && width < 5000
-        && height > 200
-        && height < 5000
-        && (width != default_width || height != default_height)
+/// Width and height of a new window, before the user resizes one.
+const VIEWER_SIZE: (u32, u32) = (900, 800);
+const EDITOR_SIZE: (u32, u32) = (800, 600);
+
+fn is_reasonable_window_size(width: u32, height: u32, default: (u32, u32)) -> bool {
+    width > 200 && width < 5000 && height > 200 && height < 5000 && (width, height) != default
 }
 
-pub(crate) fn stored_window_size(
+/// The size to open at; None when none was saved, it is unusable, or it is the
+/// default, which older versions saved without the user choosing it.
+fn stored_window_size(
     width: Option<u32>,
     height: Option<u32>,
-    default_width: u32,
-    default_height: u32,
+    default: (u32, u32),
 ) -> Option<(f64, f64)> {
     let (width, height) = (width?, height?);
-    if is_reasonable_window_size(width, height, default_width, default_height) {
+    if is_reasonable_window_size(width, height, default) {
         Some((width as f64, height as f64))
     } else {
         None
@@ -159,12 +158,8 @@ pub(crate) fn stored_window_size(
 }
 
 fn calculate_window_size(app: &AppHandle, prefs: &AppPreferences) -> tauri::Result<(f64, f64)> {
-    if let Some(size) = stored_window_size(
-        Some(prefs.window_width),
-        Some(prefs.window_height),
-        900,
-        800,
-    ) {
+    let (default_width, default_height) = VIEWER_SIZE;
+    if let Some(size) = stored_window_size(prefs.window_width, prefs.window_height, VIEWER_SIZE) {
         return Ok(size);
     }
 
@@ -172,7 +167,7 @@ fn calculate_window_size(app: &AppHandle, prefs: &AppPreferences) -> tauri::Resu
         let monitor_size = monitor.size();
         let scale_factor = monitor.scale_factor();
         let logical_height = monitor_size.height as f64 / scale_factor;
-        let page_width = 900.0;
+        let page_width = f64::from(default_width);
         let page_height = logical_height;
 
         debug_log!(
@@ -186,11 +181,11 @@ fn calculate_window_size(app: &AppHandle, prefs: &AppPreferences) -> tauri::Resu
 
         Ok((page_width, page_height))
     } else {
-        Ok((900.0, 800.0))
+        Ok((default_width.into(), default_height.into()))
     }
 }
 
-pub(crate) fn convert_to_logical(window: &tauri::Window, width: u32, height: u32) -> (u32, u32) {
+fn convert_to_logical(window: &tauri::Window, width: u32, height: u32) -> (u32, u32) {
     if let Ok(Some(monitor)) = window.current_monitor() {
         let scale_factor = monitor.scale_factor();
         let logical_width = (width as f64 / scale_factor).round() as u32;
@@ -232,7 +227,7 @@ pub(crate) async fn create_window_with_file(
         serde_json::to_string(&prefs.theme).unwrap()
     );
     let (window_label, title, change) = if let Some(ref path) = file_path {
-        let path_str = io::pathbuf_to_string(path);
+        let path_str = pathbuf_to_string(path);
         let label = registry::new_label(WINDOW_PREFIX_FILE);
         // Registering before the window is built makes concurrent opens of
         // one file settle on a single window.
@@ -240,13 +235,10 @@ pub(crate) async fn create_window_with_file(
             Ok(change) => change,
             Err(existing_label) => {
                 if !startup_gated {
-                    // An explicit open landing on a window the startup resolver
-                    // created un-gates it: the user asked for this file, so its
-                    // show moment must show it.
                     state.launch_gate.ungate(&existing_label);
                     // No transition happens, but the open still counts as
                     // recent.
-                    if let Err(e) = io::push_to_recents(app, &path_str).await {
+                    if let Err(e) = push_to_recents(app, &path_str).await {
                         eprintln!("Failed to push recents: {e}");
                     }
                 }
@@ -267,8 +259,8 @@ pub(crate) async fn create_window_with_file(
         (label, "BoltPage".to_string(), Change::default())
     };
 
-    // All windows start hidden; the frontend invokes show_window after its
-    // first render (the show-time gate lives there).
+    // Viewer windows start hidden; the frontend calls show_window after its
+    // first render.
     let built = WebviewWindowBuilder::new(app, &window_label, WebviewUrl::App("index.html".into()))
         .title(&title)
         .inner_size(width, height)
@@ -294,6 +286,87 @@ pub(crate) async fn create_window_with_file(
     }
 
     Ok(window_label)
+}
+
+// --- Window events ---
+
+/// Window-size saves waiting for the resizing to stop, per window label.
+pub(crate) type ResizeTasks = HashMap<String, tauri::async_runtime::JoinHandle<()>>;
+
+pub(crate) fn on_window_event(win: &tauri::Window, event: &tauri::WindowEvent) {
+    match event {
+        tauri::WindowEvent::Resized(size) => {
+            let app = win.app_handle().clone();
+            let label = win.label().to_string();
+            if !is_preview_window_label(&label) && !is_editor_window_label(&label) {
+                return;
+            }
+            let (lw, lh) = convert_to_logical(win, size.width, size.height);
+
+            let resize_tasks = app
+                .try_state::<AppState>()
+                .map(|state| state.inner().resize_tasks.clone());
+
+            if let Some(resize_tasks) = resize_tasks {
+                let app_clone = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let mut tasks = resize_tasks.lock().await;
+
+                    if let Some(handle) = tasks.remove(&label) {
+                        handle.abort();
+                    }
+
+                    let app_clone2 = app_clone.clone();
+                    let label_for_prefs = label.clone();
+                    let handle = tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(450)).await;
+
+                        let editor = is_editor_window_label(&label_for_prefs);
+                        let _ = prefs::update(&app_clone2, |map| {
+                            prefs::set_window_size(map, editor, lw, lh)
+                        })
+                        .await;
+                    });
+
+                    tasks.insert(label, handle);
+                });
+            }
+        }
+        tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
+            let app = win.app_handle().clone();
+            let window_label = win.label().to_string();
+            let destroyed = matches!(event, tauri::WindowEvent::Destroyed);
+
+            // The last unsaved editor a quit was waiting for.
+            if destroyed && app.state::<AppState>().quit.window_gone(&window_label) {
+                app.exit(0);
+            }
+
+            if is_editor_window_label(&window_label) {
+                // The editor can refuse a close request (a failed save
+                // keeps the window), so it leaves the registry only once
+                // destroyed; a file must never get a second editor.
+                if !destroyed {
+                    return;
+                }
+                if let Some(path) = app.state::<AppState>().windows.file_of(&window_label) {
+                    let _ = app.emit(EVENT_EDITOR_WINDOW_CLOSED, path);
+                }
+            } else if destroyed {
+                return;
+            }
+
+            tauri::async_runtime::spawn(async move {
+                let keep_session = QUITTING.load(std::sync::atomic::Ordering::SeqCst);
+                if let Err(e) =
+                    apply_transition(&app, &window_label, Transition::Closed { keep_session }).await
+                {
+                    eprintln!("Failed to update session list: {e}");
+                }
+            });
+        }
+        _ => {}
+    }
 }
 
 // --- Print ---
@@ -323,15 +396,8 @@ pub(crate) fn print_current_window(window: tauri::WebviewWindow) -> Result<(), S
 #[tauri::command]
 pub(crate) async fn show_window(app: AppHandle, window_label: String) -> Result<(), String> {
     let state = app.state::<AppState>();
-    // The show-time gate: a startup window (session restore / welcome) reaching
-    // its show moment after a document launch was observed is destroyed unseen —
-    // unless it is itself a requested document, in which case it IS the doc
-    // window and must show (also keeps the Opened dedupe from ever racing a
-    // destroy of the window it lands on).
     let file = state.windows.file_of(&window_label);
     if state.launch_gate.on_show(&window_label, file.as_deref()) == ShowDecision::Destroy {
-        // Deliberately keep_session: the saved session must survive a
-        // file launch so the next plain launch still restores it.
         let _ = apply_transition(
             &app,
             &window_label,
@@ -353,19 +419,6 @@ pub(crate) async fn show_window(app: AppHandle, window_label: String) -> Result<
     Ok(())
 }
 
-#[tauri::command]
-pub(crate) fn refresh_preview(app: AppHandle, window: String) -> Result<(), String> {
-    if let Some(path) = app.state::<AppState>().windows.file_of(&window) {
-        io::invalidate_cache_for_path_sync(&app, &path);
-    }
-    if let Some(preview_window) = app.get_webview_window(&window) {
-        preview_window
-            .eval("refreshFile()")
-            .map_err(|e| format!("Failed to refresh preview: {e}"))?;
-    }
-    Ok(())
-}
-
 /// Where a window is in its document: a line or a scroll fraction, by kind
 /// (`top()` in scroll-sync.js).
 #[derive(Debug, Serialize, Deserialize)]
@@ -379,18 +432,13 @@ pub(crate) struct ScrollPosition {
 pub(crate) async fn open_editor_window(
     app: AppHandle,
     file_path: String,
-    preview_window: String,
     position: Option<ScrollPosition>,
 ) -> Result<(), String> {
     let state = app.state::<AppState>();
     state.grants.authorize(&file_path)?;
 
     let editor_label = registry::new_label(WINDOW_PREFIX_EDITOR);
-    if let Err(existing_label) =
-        state
-            .windows
-            .open_editor(&editor_label, &file_path, &preview_window)
-    {
+    if let Err(existing_label) = state.windows.open_editor(&editor_label, &file_path) {
         if let Some(existing) = app.get_webview_window(&existing_label) {
             let _ = existing.set_focus();
         }
@@ -405,19 +453,17 @@ pub(crate) async fn open_editor_window(
     let (editor_width, editor_height) = stored_window_size(
         prefs.editor_window_width,
         prefs.editor_window_height,
-        800,
-        600,
+        EDITOR_SIZE,
     )
-    .unwrap_or((800.0, 600.0));
+    .unwrap_or((EDITOR_SIZE.0.into(), EDITOR_SIZE.1.into()));
     let built =
         WebviewWindowBuilder::new(&app, &editor_label, WebviewUrl::App("editor.html".into()))
             .title(format!("BoltPage Editor - {file_name}"))
             .inner_size(editor_width, editor_height)
             .browser_accelerator_keys(BROWSER_KEYS)
             .initialization_script(format!(
-                "window.__INITIAL_FILE_PATH__ = {}; window.__PREVIEW_WINDOW__ = {}; window.__INITIAL_POSITION__ = {}; document.documentElement.setAttribute('data-theme', {});",
+                "window.__INITIAL_FILE_PATH__ = {}; window.__INITIAL_POSITION__ = {}; document.documentElement.setAttribute('data-theme', {});",
                 serde_json::to_string(&file_path).unwrap(),
-                serde_json::to_string(&preview_window).unwrap(),
                 serde_json::to_string(&position).unwrap(),
                 serde_json::to_string(&prefs.theme).unwrap()
             ))
@@ -434,54 +480,85 @@ pub(crate) async fn open_editor_window(
 
 #[tauri::command]
 pub(crate) async fn create_new_window_command(app: AppHandle) -> Result<String, String> {
-    // Always a blank window: the webview must not be able to pass an arbitrary
-    // path here, because create_window_with_file grants it via Grants::grant_path.
-    // File-bearing opens go through trusted Rust entry points (CLI, Launch
-    // Services, recents/menu) that call create_window_with_file directly.
+    // Takes no path: create_window_with_file grants the file it opens, so the
+    // webview must not be able to name one.
     create_window_with_file(&app, None, false)
         .await
         .map_err(|e| format!("Failed to create window: {e}"))
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub(crate) struct WindowInfo {
-    pub label: String,
-    pub title: String,
-    pub file_path: String,
+/// The label of the viewer window showing `path`, if any.
+#[tauri::command]
+pub(crate) fn find_viewer(app: AppHandle, path: String) -> Option<String> {
+    app.state::<AppState>().windows.viewer_of(&path)
+}
+
+/// The calling window now shows `path` in place of what it showed.
+#[tauri::command]
+pub(crate) async fn open_tracked_file(
+    app: AppHandle,
+    window: tauri::Window,
+    path: String,
+) -> Result<(), String> {
+    apply_transition(&app, window.label(), Transition::Switch(&path)).await
+}
+
+// --- Tauri commands: dialogs ---
+
+/// Ask for a file to open and grant it. The caller opens it, which records it
+/// as recent.
+#[tauri::command]
+pub(crate) async fn open_file_dialog(app: AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let app_clone = app.clone();
+    let picked = off_main_thread(move || {
+        Ok(app_clone
+            .dialog()
+            .file()
+            .add_filter("Supported", &WORKSPACE_EXTENSIONS)
+            .add_filter("Markdown", Kind::Markdown.extensions())
+            .add_filter("JSON", Kind::Json.extensions())
+            .add_filter("YAML", Kind::Yaml.extensions())
+            .add_filter("Text", Kind::Txt.extensions())
+            .add_filter("PDF", &[PDF_EXTENSION])
+            .blocking_pick_file())
+    })
+    .await?;
+    let path = picked.map(|p| p.to_string());
+    if let Some(path) = &path {
+        app.state::<AppState>().grants.grant_path(path);
+    }
+    Ok(path)
+}
+
+/// Pick a file and open it in a viewer window of its own (Open from an editor
+/// window, which has no preview to show it in). The path comes from the
+/// dialog, not from the webview, so opening it grants it.
+#[tauri::command]
+pub(crate) async fn open_file_in_new_window(app: AppHandle) -> Result<(), String> {
+    let Some(path) = open_file_dialog(app.clone()).await? else {
+        return Ok(());
+    };
+    create_window_with_file(&app, Some(PathBuf::from(path)), false)
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("Failed to open window: {e}"))
 }
 
 #[tauri::command]
-pub(crate) fn get_all_windows(app: AppHandle) -> Result<Vec<WindowInfo>, String> {
-    let state = app.state::<AppState>();
-    let mut windows = Vec::new();
+pub(crate) async fn create_new_markdown_file(app: AppHandle) -> Result<Option<String>, String> {
+    const FILTERS: &[(&str, &[&str])] = &[("Markdown", &["md", "markdown"]), ("All Files", &["*"])];
+    let Some(path) = pick_save_path(&app, FILTERS).await? else {
+        return Ok(None);
+    };
+    create_empty_file(&path)?;
 
-    for (label, window) in app.webview_windows() {
-        let title = window.title().unwrap_or_else(|_| "Untitled".to_string());
-        let file_path = state.windows.file_of(&label).unwrap_or_default();
+    let window_label = create_window_with_file(&app, Some(path), false)
+        .await
+        .map_err(|e| format!("Failed to open window: {e}"))?;
 
-        windows.push(WindowInfo {
-            label: label.to_string(),
-            title,
-            file_path,
-        });
-    }
-
-    Ok(windows)
-}
-
-#[tauri::command]
-pub(crate) fn focus_window(app: AppHandle, window_label: String) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window(&window_label) {
-        window
-            .set_focus()
-            .map_err(|e| format!("Failed to focus window: {e}"))?;
-        window
-            .show()
-            .map_err(|e| format!("Failed to show window: {e}"))?;
-        Ok(())
-    } else {
-        Err("Window not found".to_string())
-    }
+    Ok(Some(window_label))
 }
 
 // --- Tests ---
@@ -492,10 +569,10 @@ mod tests {
 
     #[test]
     fn stored_window_size_ignores_defaults_and_invalid_values() {
-        assert_eq!(stored_window_size(Some(900), Some(800), 900, 800), None);
-        assert_eq!(stored_window_size(Some(100), Some(800), 900, 800), None);
+        assert_eq!(stored_window_size(Some(900), Some(800), VIEWER_SIZE), None);
+        assert_eq!(stored_window_size(Some(100), Some(800), VIEWER_SIZE), None);
         assert_eq!(
-            stored_window_size(Some(1200), Some(900), 900, 800),
+            stored_window_size(Some(1200), Some(900), VIEWER_SIZE),
             Some((1200.0, 900.0))
         );
     }

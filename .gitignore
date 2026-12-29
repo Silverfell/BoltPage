@@ -17,7 +17,7 @@ target/
 *.rpm
 *.exe
 
-# Node/JS (covers astrojs_website and any subproject)
+# Node/JS
 node_modules/
 **/node_modules/
 dist/
@@ -61,7 +61,7 @@ Thumbs.db
 .claude/
 CLAUDE.MD
 
-# Claude agent memory
+# Old project log
 project.db
 project.db-wal
 project.db-shm

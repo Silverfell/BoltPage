@@ -2,19 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<!-- Application Category -->
-	<key>LSApplicationCategoryType</key>
-	<string>public.app-category.productivity</string>
-
-	<!-- Explicit Bundle Identifier to match tauri.conf.json -->
-	<key>CFBundleIdentifier</key>
-	<string>com.dpm.boltpage</string>
-	
-	<!-- Bundle Display Name -->
-    <key>CFBundleDisplayName</key>
-    <string>BoltPage</string>
-	
-		<!-- Document Types Configuration (macOS authoritative; Tauri won't merge when a custom plist exists) -->
+		<!-- Replaces the list Tauri generates from tauri.conf.json fileAssociations,
+		     which has no icon file. tests/shared.test.js compares the extensions. -->
 		<key>CFBundleDocumentTypes</key>
 		<array>
 			<!-- Markdown Files -->
@@ -205,54 +194,10 @@
 		</dict>
 	</array>
 	
-    <!-- Exported Type Declarations (for future BoltPage-specific formats) -->
-	<key>UTExportedTypeDeclarations</key>
-	<array>
-        <!-- BoltPage Enhanced Markdown -->
-		<dict>
-			<key>UTTypeConformsTo</key>
-			<array>
-				<string>net.daringfireball.markdown</string>
-				<string>public.plain-text</string>
-			</array>
-            <key>UTTypeDescription</key>
-            <string>BoltPage Enhanced Markdown</string>
-			<key>UTTypeIdentifier</key>
-            <string>com.boltpage.enhanced-markdown</string>
-			<key>UTTypeTagSpecification</key>
-			<dict>
-				<key>public.filename-extension</key>
-				<array>
-					<string>mrmd</string>
-				</array>
-				<key>public.mime-type</key>
-				<array>
-            <string>text/x-boltpage-markdown</string>
-				</array>
-			</dict>
-		</dict>
-	</array>
-	
-	<!-- Human Interface Guidelines Compliance -->
-	<key>LSMinimumSystemVersion</key>
-	<string>10.13</string>
-	
-	<!-- Allow Multiple Instances -->
 	<key>LSMultipleInstancesProhibited</key>
 	<false/>
 	
-	<!-- File System Access -->
 	<key>NSSupportsAutomaticGraphicsSwitching</key>
 	<true/>
-	
-	<!-- Quick Look Integration -->
-	<key>QLSupportedContentTypes</key>
-	<array>
-		<string>net.daringfireball.markdown</string>
-		<string>public.json</string>
-		<string>public.yaml</string>
-		<string>public.plain-text</string>
-		<string>com.adobe.pdf</string>
-	</array>
 </dict>
 </plist>

@@ -1,23 +1,11 @@
 #!/usr/bin/env bash
 
-# release-build.sh — run the release flow from a tag that is already pushed.
-#
-# The flow: dev -> main PR, then a lightweight tag on main. Pushing the v* tag
-# runs release.yml, which builds, notarizes and publishes the GitHub Release.
-# This script picks up from there:
-#   1. confirm v<version> exists on GitHub and its commit is on main
-#   2. wait for the GitHub Release to be published with its three assets
-#   3. run update-cask.sh (cask rewrite + Homebrew tap push)
-#   4. remind you to commit the cask on dev
-#
-# It builds nothing and pushes no tag; its only push is update-cask.sh's cask
-# push to the tap. The tag name is v + the package.json version, taken from
-# boltpage/scripts/release-identity.sh (the rule release.yml's check-tag job
-# enforces), and only that exact tag is looked for.
+# finish-release.sh — finish a release once its v* tag is pushed from main: wait
+# for release.yml to publish it, then run update-cask.sh (cask + Homebrew tap).
 #
 # Usage:
-#   ./release-build.sh              # after pushing the tag from main
-#   DRY_RUN=1 ./release-build.sh    # same checks; update-cask.sh rewrites the
+#   ./finish-release.sh             # after pushing the tag from main
+#   DRY_RUN=1 ./finish-release.sh   # same checks; update-cask.sh rewrites the
 #                                   # cask locally and skips the tap push
 #
 # Env overrides: GH_REPO (default Silverfell/BoltPage, as in update-cask.sh),
@@ -39,11 +27,8 @@ require_cmd() {
 # gh queries GitHub; git is used by update-cask.sh to push the tap.
 for c in gh git; do require_cmd "$c"; done
 
-# Version, tag and asset names come from release-identity.sh. Captured before
-# eval so a failure stops the script (eval of a failed substitution would
-# succeed on empty input). RELEASE_VERSION is cleared so a stray one in the
-# environment cannot move the tag away from the package.json version that
-# update-cask.sh uses below.
+# Captured before eval so a failure stops the script. RELEASE_VERSION is cleared
+# so the tag matches the package.json version update-cask.sh uses.
 IDENTITY="$(RELEASE_VERSION= sh "$ROOT_DIR/boltpage/scripts/release-identity.sh")"
 eval "$IDENTITY"
 echo "==> Release flow for $TAG ($REPO)"

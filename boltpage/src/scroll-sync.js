@@ -1,13 +1,7 @@
 // Scroll sync between the windows showing one file (preview and editor).
 //
 // A window builds one instance at boot and routes all of its scrolling
-// through it:
-//
-//   const sync = createScrollSync({ adapter, emit, listen, clock });
-//   scroller.addEventListener('scroll', sync.onScroll);
-//   sync.programmatic(() => { /* any scroll the window makes itself */ });
-//   const anchor = sync.top();  /* ...re-render... */  sync.scrollTo(anchor);
-//   sync.catchUp(position);     /* once, when the window can first scroll */
+// through it.
 //
 // adapter - the window's side of the contract:
 //   label              own window label

@@ -2,37 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createScrollSync } from '../src/scroll-sync.js';
+import { fakeClock } from './support/fake-clock.js';
 import { EVENT_SCROLL_SYNC, KIND_MARKDOWN, KIND_JSON, KIND_YAML, KIND_TXT } from '../src/constants.js';
 
 const DEBOUNCE_MS = 50;
 const GUARD_MS = 100;
-
-function fakeClock() {
-    let now = 0;
-    let nextId = 1;
-    const timers = new Map();
-    return {
-        setTimeout(fn, ms) {
-            const id = nextId++;
-            timers.set(id, { fn, at: now + ms });
-            return id;
-        },
-        clearTimeout(id) {
-            timers.delete(id);
-        },
-        advance(ms) {
-            const end = now + ms;
-            for (;;) {
-                const due = [...timers].filter(([, t]) => t.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
-                if (!due) break;
-                timers.delete(due[0]);
-                now = due[1].at;
-                due[1].fn();
-            }
-            now = end;
-        },
-    };
-}
 
 // One window: a fake adapter over plain state, with emitted payloads and
 // scroll calls recorded, and deliver() standing in for the event bus.

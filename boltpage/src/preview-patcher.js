@@ -11,9 +11,6 @@
 //       onOutlineChanged,             // the heading outline needs rebuilding
 //       onMetricsInvalidated,         // cached layout measurements are stale
 //   });
-//   patcher.patch(html);                           // on-type render
-//   patcher.patch(html, { outlineOnFull: true });  // file open or reload
-//   patcher.swap(html);                            // PDF: replace everything
 //
 // Each top-level preview node is keyed (WeakMap) by a hash of its
 // pre-enhancement serialization: KaTeX and Mermaid mutate rendered nodes in
@@ -67,9 +64,10 @@ export function collectRenderTargets(scope, selector) {
     return out;
 }
 
-/** Prefix every document-supplied id with "md-". Called once per inserted
- *  node, and unconditionally: a heading "MD files" arrives as "md-files" and
- *  must become "md-md-files" for its links to find it. */
+/** Prefix every document-supplied id with "md-", so none can clobber an app
+ *  element's id. Called once per inserted node, and unconditionally: a heading
+ *  "MD files" arrives as "md-files" and must become "md-md-files" for its
+ *  links to find it. */
 function prefixIds(scope) {
     for (const el of collectRenderTargets(scope, '[id]')) {
         el.id = 'md-' + el.id;
@@ -87,11 +85,10 @@ export function createPreviewPatcher({ container, parse, enhancers, find, onOutl
     let lastTocSignature = null;
 
     /**
-     * Show `html`, replacing only the changed run of top-level nodes (common
-     * prefix/suffix matched by pre-enhancement key; a typing edit yields one
-     * contiguous run). Enhancers run only inside inserted nodes; scroll is
-     * untouched. The outline callback fires when the headings changed, and
-     * with `outlineOnFull` also when nothing could be kept. Returns { full }.
+     * Show `html`, replacing only the run of top-level nodes that changed;
+     * scroll is untouched. The outline callback fires when the headings
+     * changed, and with `outlineOnFull` also when nothing could be kept.
+     * Returns { full }.
      */
     function patch(html, { outlineOnFull = false } = {}) {
         // Find-highlight spans would distort the keys of old nodes.
@@ -120,8 +117,6 @@ export function createPreviewPatcher({ container, parse, enhancers, find, onOutl
 
         const insertedEls = inserted.filter(n => n.nodeType === ELEMENT_NODE);
         if (insertedEls.length) {
-            // Prefix document-supplied ids (heading slugs from the Rust render
-            // included) so they can never clobber app element ids.
             prefixIds(insertedEls);
             // fire-and-forget, scoped to what actually changed
             for (const enhance of enhancers) enhance(insertedEls).catch(() => {});

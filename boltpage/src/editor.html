@@ -4,13 +4,14 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>BoltPage Editor</title>
+    <link rel="stylesheet" href="shared.css">
     <link rel="stylesheet" href="editor.css">
     <script type="module" src="/editor.js" defer></script>
 </head>
 <body>
-    <div class="editor-shell">
-        <header class="editor-header">
-            <div class="editor-header-main">
+    <div class="app-shell">
+        <header class="app-header">
+            <div class="header-main">
                 <div class="header-lead">
                     <div class="toolbar-group">
                         <div class="seg" role="group" aria-label="Editor text size">
@@ -35,14 +36,14 @@
                         </button>
                     </div>
                     <div class="toolbar-group">
-                        <button id="find-btn" class="toolbar-btn" title="Find (Ctrl+F)" aria-label="Find">
+                        <button id="find-btn" class="toolbar-btn" title="Find" data-shortcut="find" aria-label="Find">
                             <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2">
                                 <circle cx="8.5" cy="8.5" r="5.5"/>
                                 <path d="M13 13l4 4"/>
                             </svg>
                             <span class="label">Find</span>
                         </button>
-                        <button id="editor-inspector-toggle" class="toolbar-btn icon-only" title="Show inspector (Ctrl+Shift+I)" aria-label="Show inspector">
+                        <button id="editor-inspector-toggle" class="toolbar-btn icon-only" title="Show inspector" data-shortcut="inspector" aria-label="Show inspector">
                             <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5">
                                 <rect x="3" y="4" width="14" height="12" rx="1.5"/>
                                 <path d="M12 4v12"/>

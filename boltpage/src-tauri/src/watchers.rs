@@ -8,12 +8,11 @@ use tokio::time::{sleep, Duration};
 
 use crate::constants::EVENT_FILE_CHANGED;
 use crate::io;
+use crate::paths::{event_targets_file, paths_match};
 
 // Global file watchers storage with dedup by file path and debounced emits
 pub(crate) struct FileWatcherInner {
     watchers: HashMap<String, RecommendedWatcher>,
-    /// Stored to keep the channel alive; dropping the sender closes the receiver.
-    senders: HashMap<String, mpsc::UnboundedSender<()>>,
     debounce_tasks: HashMap<String, tauri::async_runtime::JoinHandle<()>>,
     subs: HashMap<String, Vec<String>>,
 }
@@ -27,7 +26,6 @@ impl Default for FileWatchers {
         Self {
             inner: Arc::new(Mutex::new(FileWatcherInner {
                 watchers: HashMap::new(),
-                senders: HashMap::new(),
                 debounce_tasks: HashMap::new(),
                 subs: HashMap::new(),
             })),
@@ -56,7 +54,6 @@ fn prune_orphaned_watchers(inner: &mut FileWatcherInner) {
     for file in to_remove {
         inner.subs.remove(&file);
         inner.watchers.remove(&file);
-        inner.senders.remove(&file);
         if let Some(handle) = inner.debounce_tasks.remove(&file) {
             handle.abort();
         }
@@ -80,15 +77,15 @@ fn watch_file(
 ) -> Result<RecommendedWatcher, String> {
     let mut folders = vec![path.parent().unwrap_or(&path).to_path_buf()];
     let real_folder = real_path.parent().unwrap_or(&real_path);
-    if !io::paths_match(&folders[0], real_folder) {
+    if !paths_match(&folders[0], real_folder) {
         folders.push(real_folder.to_path_buf());
     }
     let mut watcher = RecommendedWatcher::new(
         move |res: Result<notify::Event, notify::Error>| {
             if let Ok(event) = res {
                 if is_refresh_relevant_event(&event.kind)
-                    && (io::event_targets_file(&event.paths, &path)
-                        || io::event_targets_file(&event.paths, &real_path))
+                    && (event_targets_file(&event.paths, &path)
+                        || event_targets_file(&event.paths, &real_path))
                 {
                     on_change();
                 }
@@ -119,13 +116,11 @@ pub(crate) async fn start_file_watcher(
     let mut inner = watchers.inner.lock().await;
     unsubscribe_window_from_all(&mut inner, &window_label);
 
-    // Register subscription
     let entry = inner.subs.entry(file_path.clone()).or_default();
     if !entry.iter().any(|w| w == &window_label) {
         entry.push(window_label.clone());
     }
 
-    // If watcher already exists for this file, we're done
     if inner.watchers.contains_key(&file_path) {
         return Ok(());
     }
@@ -133,9 +128,8 @@ pub(crate) async fn start_file_watcher(
     // Create watcher while holding lock to prevent duplicate creation.
     // Watcher creation is fast (OS notification setup only).
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let tx_for_watcher = tx.clone();
     let watcher = watch_file(PathBuf::from(&file_path), real_path, move || {
-        let _ = tx_for_watcher.send(());
+        let _ = tx.send(());
     })?;
 
     // Spawn a debounced notifier for this file path
@@ -152,7 +146,6 @@ pub(crate) async fn start_file_watcher(
             let file2 = file_key.clone();
             pending_task = Some(tauri::async_runtime::spawn(async move {
                 sleep(Duration::from_millis(250)).await;
-                // Invalidate any cached HTML for this file
                 io::invalidate_cache_for_path(&app2, &file2).await;
                 // Every window hears every event, whichever window it is
                 // aimed at, so the path tells them whose file changed.
@@ -161,9 +154,7 @@ pub(crate) async fn start_file_watcher(
         }
     });
 
-    // Store watcher, sender, and debounce task (lock still held)
     inner.watchers.insert(file_path.clone(), watcher);
-    inner.senders.insert(file_path.clone(), tx);
     inner.debounce_tasks.insert(file_path.clone(), handle);
 
     Ok(())
