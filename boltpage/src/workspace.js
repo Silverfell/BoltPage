@@ -88,15 +88,20 @@ export function createWorkspace({ invoke, currentFile, openFile, openHit, showSi
                 const childrenBox = document.createElement('div');
                 childrenBox.className = 'tree-children';
                 container.appendChild(childrenBox);
+                let clicks = 0;
                 row.addEventListener('click', async () => {
-                    childrenBox.innerHTML = '';
+                    const click = ++clicks;
                     if (expandedDirs.has(entry.path)) {
+                        childrenBox.replaceChildren();
                         expandedDirs.delete(entry.path);
                         row.classList.remove('expanded');
                     } else {
                         expandedDirs.add(entry.path);
                         row.classList.add('expanded');
-                        await renderDirInto(childrenBox, entry.path, depth + 1);
+                        const fresh = document.createElement('div');
+                        await renderDirInto(fresh, entry.path, depth + 1);
+                        if (click !== clicks) return; // clicked again meanwhile
+                        childrenBox.replaceChildren(...fresh.childNodes);
                         markCurrentFile();
                     }
                 });
@@ -125,6 +130,8 @@ export function createWorkspace({ invoke, currentFile, openFile, openHit, showSi
         if (next !== folder) {
             folder = next;
             expandedDirs.clear();
+            clearTimeout(searchTimer);
+            searches++;
             if (!folder) activeTab = 'outline';
             else if (!currentFile()) activeTab = 'files';
             el('file-tree').innerHTML = '';
@@ -182,11 +189,11 @@ export function createWorkspace({ invoke, currentFile, openFile, openHit, showSi
     // --- Search tab ---
 
     let searchTimer = null;
-    let lastQuery = '';
+    let searches = 0;
 
     async function runSearch(query) {
         if (!folder) return;
-        lastQuery = query;
+        const search = ++searches;
         let res;
         try {
             res = await invoke('search_workspace', { query });
@@ -194,7 +201,7 @@ export function createWorkspace({ invoke, currentFile, openFile, openHit, showSi
             console.error('Workspace search failed:', err);
             return;
         }
-        if (query !== lastQuery) return; // a newer search superseded this one
+        if (search !== searches) return; // a newer search or folder superseded this one
         const hits = res.hits || [];
         const term = query.trim();
         el('search-status').hidden = term.length < 2;

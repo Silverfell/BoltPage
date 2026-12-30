@@ -232,6 +232,7 @@ pub fn run() {
             workspace::list_dir,
             workspace::list_workspace_files,
             workspace::search_workspace,
+            quit::quit_app,
             quit::set_unsaved,
             quit::ask_unsaved_close,
             window::show_window,

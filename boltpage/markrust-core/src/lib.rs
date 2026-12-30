@@ -507,6 +507,24 @@ pub fn render(kind: Kind, source: &str) -> Result<String, String> {
     }
 }
 
+/// YAML front matter (`---` fences at the very start), shown as a collapsed
+/// <details> block, and where the text after it starts. Further down, `---` is
+/// a rule: the parser takes a block between two of them for metadata anywhere.
+fn split_front_matter(content: &str) -> (String, usize) {
+    let mut parser =
+        Parser::new_ext(content, Options::ENABLE_YAML_STYLE_METADATA_BLOCKS).into_offset_iter();
+    let mut text = String::new();
+    match parser.next() {
+        Some((Event::Start(Tag::MetadataBlock(_)), range)) if range.start == 0 => {
+            while let Some((Event::Text(part), _)) = parser.next() {
+                text.push_str(&part);
+            }
+            (text, range.end)
+        }
+        _ => (text, 0),
+    }
+}
+
 fn render_markdown(content: &str) -> String {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
@@ -514,31 +532,20 @@ fn render_markdown(content: &str) -> String {
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TASKLISTS);
     options.insert(Options::ENABLE_MATH);
-    options.insert(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
 
-    let parser = Parser::new_ext(content, options).into_offset_iter();
+    let (front_matter, body_start) = split_front_matter(content);
+    let parser = Parser::new_ext(&content[body_start..], options)
+        .into_offset_iter()
+        .map(|(event, range)| (event, range.start + body_start..range.end + body_start));
 
     let mut in_code_block = false;
     let mut code_block_lang = String::new();
     let mut code_block_content = String::new();
-    // YAML front matter (`---` fences at the very start) is taken out of the
-    // event stream and shown as a collapsed <details> block.
-    let mut in_metadata = false;
-    let mut front_matter = String::new();
 
     let mut events = Vec::new();
 
     for (event, range) in parser {
         match event {
-            Event::Start(Tag::MetadataBlock(_)) => {
-                in_metadata = true;
-            }
-            Event::End(TagEnd::MetadataBlock(_)) => {
-                in_metadata = false;
-            }
-            Event::Text(text) if in_metadata => {
-                front_matter.push_str(&text);
-            }
             Event::Start(Tag::CodeBlock(kind)) => {
                 in_code_block = true;
                 code_block_lang = match kind {
@@ -958,6 +965,22 @@ mod tests {
         let out = markdown("para\n\n---\n\nafter\n");
         assert!(out.contains("<hr"), "got: {out}");
         assert!(!out.contains("front-matter"), "got: {out}");
+    }
+
+    #[test]
+    fn only_a_block_at_the_start_is_front_matter() {
+        let html = markdown("# T\n\nIntro.\n\n---\nMiddle.\n\n---\n\nEnd.\n");
+        assert!(!html.contains("front-matter"), "{html}");
+        assert!(html.find("Intro.") < html.find("Middle."), "{html}");
+        assert!(html.find("Middle.") < html.find("End."), "{html}");
+        assert_eq!(html.matches("<hr").count(), 2, "{html}");
+        let html = markdown("---\ntitle: x\n---\n\nIt costs $5-$10.\n\n---\nMiddle.\n\n---\n");
+        assert_eq!(html.matches("front-matter").count(), 1, "{html}");
+        assert!(html.contains("<pre>title: x</pre>"), "{html}");
+        assert!(
+            html.contains("<p>Middle.</p>") && html.contains("$5-$10"),
+            "{html}"
+        );
     }
 
     #[test]

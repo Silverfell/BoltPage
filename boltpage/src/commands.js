@@ -3,8 +3,8 @@
 //
 // Command fields; only id and action are required:
 //   keys       'Mod+Shift+F' (Mod is Cmd/Ctrl) or a two-key chord 'Mod+K Mod+P'.
-//   native     true when the native menu accelerator serves the binding: it is
-//              the hint and is checked for duplicates, but gets no key handler.
+//              A menu item's shortcut belongs here too: on Windows it does not
+//              reach the menu while the page has the focus.
 //   menu       menu event name that runs the command.
 //   menuDelay  ms to wait after the menu event before the focus check.
 //   label      palette label, a string or a function returning one. A command
@@ -62,9 +62,7 @@ export function createCommands(table, { mac, hasFocus }) {
             hints.set(c.id, strokes.map(s => strokeHint(s, mac)).join(' '));
             const [first, second] = strokes;
             const action = () => run(c);
-            if (c.native) {
-                // The menu accelerator serves it.
-            } else if (second) {
+            if (second) {
                 const chord = chords.get(strokeId(first)) ?? { first, seconds: [] };
                 chord.seconds.push({ ...second, action });
                 chords.set(strokeId(first), chord);

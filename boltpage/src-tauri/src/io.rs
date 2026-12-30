@@ -313,25 +313,40 @@ pub(crate) async fn read_file_bytes_b64(app: AppHandle, path: String) -> Result<
     .await
 }
 
+/// Write `content` over an existing file. False, with nothing written, when
+/// the file no longer holds `expected`: another program changed it.
+fn replace_text(path: &Path, content: &str, expected: Option<&str>) -> Result<bool, String> {
+    if !path.exists() {
+        return Err("File does not exist. Use create to make new files.".to_string());
+    }
+    let _saving = SAVING.write().expect("save lock poisoned");
+    if let Some(expected) = expected {
+        let current = fs::read(path).map_err(|e| format!("Failed to read file: {e}"))?;
+        if current != expected.as_bytes() {
+            return Ok(false);
+        }
+    }
+    atomic_write_file(path, content)?;
+    Ok(true)
+}
+
 #[tauri::command]
 pub(crate) async fn write_file(
     app: AppHandle,
     path: String,
     content: String,
-) -> Result<(), String> {
+    expected: Option<String>,
+) -> Result<bool, String> {
     let canonical = app.state::<AppState>().grants.authorize(&path)?;
-    off_main_thread(move || {
-        if !canonical.exists() {
-            return Err("File does not exist. Use create to make new files.".to_string());
-        }
-        let _saving = SAVING.write().expect("save lock poisoned");
-        atomic_write_file(&canonical, &content)
-    })
-    .await?;
+    let written =
+        off_main_thread(move || replace_text(&canonical, &content, expected.as_deref())).await?;
+    if !written {
+        return Ok(false);
+    }
     invalidate_cache_for_path(&app, &path).await;
     // At once, where the watcher takes a moment and may miss a network volume.
     let _ = app.emit(EVENT_FILE_CHANGED, &path);
-    Ok(())
+    Ok(true)
 }
 
 #[tauri::command]
@@ -550,6 +565,22 @@ mod tests {
         assert_eq!(sniff_image_ext(b""), None);
         // Truncated RIFF header must not panic.
         assert_eq!(sniff_image_ext(b"RIFF\x00\x00"), None);
+    }
+
+    #[test]
+    fn replace_text_refuses_when_the_file_changed() {
+        let dir = unique_temp_dir();
+        let path = dir.join("a.md");
+        fs::write(&path, "other").unwrap();
+        assert_eq!(replace_text(&path, "mine", Some("original")), Ok(false));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "other");
+        fs::write(&path, [0xff, 0xfe]).unwrap();
+        assert_eq!(replace_text(&path, "mine", Some("original")), Ok(false));
+        assert_eq!(replace_text(&path, "mine", None), Ok(true));
+        assert_eq!(replace_text(&path, "mine 2", Some("mine")), Ok(true));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "mine 2");
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(replace_text(&path, "mine", None).is_err());
     }
 
     #[test]

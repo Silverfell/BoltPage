@@ -476,6 +476,7 @@ async function load(filePath, sequence) {
     currentKind = kind;
     currentFilePath = filePath;
     let fullSwap = true;
+    if (!sameFile) previewPatcher.reset();
     if (pdfUrl) previewPatcher.swap(html);
     else fullSwap = previewPatcher.patch(html, { outlineOnFull: true }).full;
     document.body.classList.toggle('pdf-mode', !!pdfUrl);
@@ -818,6 +819,10 @@ const commands = createCommands([
     { id: 'theme-menu',  keys: 'Mod+T',       action: () => toggleThemeMenu() },
     { id: 'select-all',  keys: 'Mod+A',       action: () => selectAllDocument() },
     { id: 'palette',     keys: 'Mod+K Mod+P', menu: EVENT_MENU_COMMAND_PALETTE, action: () => commandPalette.open() },
+    { id: 'export-pdf',  keys: 'Mod+Shift+P',
+      action: () => invoke('print_current_window').catch(err => console.error('Print failed:', err)) },
+    // The Mac's own Quit takes Cmd+Q.
+    ...(IS_MAC ? [] : [{ id: 'quit', keys: 'Mod+Q', action: () => invoke('quit_app').catch(err => console.error('Quit failed:', err)) }]),
 ], { mac: IS_MAC, hasFocus: () => document.hasFocus() });
 
 const commandPalette = createCommandPalette(commands.paletteActions);

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createDocumentSession, settleBeforeClose } from '../src/document-session.js';
+import { createDocumentSession, reformat, settleBeforeClose } from '../src/document-session.js';
 import { fakeClock } from './support/fake-clock.js';
 
 const AUTOSAVE_MS = 700;
@@ -55,14 +55,16 @@ function harness({ kind = 'markdown', disk = '' } = {}) {
             await maybeHold('read');
             return text;
         },
-        write: async (content) => {
+        write: async (content, expected) => {
             h.writes += 1;
             h.activeWrites += 1;
             h.maxActiveWrites = Math.max(h.maxActiveWrites, h.activeWrites);
             try {
                 await maybeHold('write');
                 if (h.failWrites) throw new Error('disk full');
+                if (expected !== null && h.disk !== expected) return false;
                 h.disk = content;
+                return true;
             } finally {
                 h.activeWrites -= 1;
             }
@@ -331,6 +333,42 @@ test('autosave leaves a file alone that changed under unsaved edits, until it is
     assert.equal(h.disk, 'mine again');
 });
 
+test('a change nobody reported yet is not overwritten', async () => {
+    const h = await loaded({ disk: 'a\r\n' });
+    h.type('mine\n');
+    h.disk = 'theirs\r\n';
+    await h.advance(AUTOSAVE_MS); // the watcher is late, or misses it altogether
+    assert.equal(h.disk, 'theirs\r\n');
+    assert.equal(h.text, 'mine\n');
+    assert.equal(h.session.dirty, true);
+    assert.equal(h.statuses.at(-1), 'File changed on disk');
+
+    assert.equal(await h.session.save({ overwrite: true }), 'persisted');
+    assert.equal(h.disk, 'mine\r\n');
+});
+
+test('Cmd+S overwrites only a change the user has been told about', async () => {
+    const h = await loaded({ disk: 'a' });
+    h.type('mine');
+    h.disk = 'theirs';
+    assert.equal(await h.session.save({ overwrite: true }), 'conflict');
+    assert.equal(h.disk, 'theirs');
+    assert.equal(h.statuses.at(-1), 'File changed on disk');
+    assert.equal(await h.session.save({ overwrite: true }), 'persisted');
+    assert.equal(h.disk, 'mine');
+});
+
+test('a changed file that cannot be read any more is not overwritten', async () => {
+    const h = await loaded({ disk: 'a' });
+    h.type('mine');
+    h.disk = 'not UTF-8';
+    h.failReads = true;
+    await h.session.externalChange();
+    await h.advance(AUTOSAVE_MS);
+    assert.equal(h.disk, 'not UTF-8');
+    assert.equal(h.statuses.at(-1), 'File changed on disk');
+});
+
 test('closing asks before it overwrites or drops anything', async () => {
     const conflicted = async () => {
         const h = await loaded({ disk: 'a' });
@@ -390,6 +428,17 @@ test('CRLF line endings survive a save', async () => {
     lf.type('a\nb\nc\n');
     await lf.session.save();
     assert.equal(lf.disk, 'a\nb\nc\n');
+});
+
+test('line endings another program changed are kept', async () => {
+    const h = await loaded({ disk: 'a\r\nb\r\n' });
+    h.disk = 'a\nb\n';
+    await h.session.externalChange();
+    assert.equal(h.session.eol, 'LF');
+    assert.deepEqual(h.replacements, []); // the text is the same
+    h.type('a\nb\nc\n');
+    await h.session.save();
+    assert.equal(h.disk, 'a\nb\nc\n');
 });
 
 test('a file mixing line ends keeps them outside the edited lines', async () => {
@@ -503,4 +552,31 @@ test('typing while a changed JSON file is being formatted is kept', async () => 
     await change;
     assert.equal(h.text, '{"mine":1}');
     assert.equal(h.statuses.at(-1), 'File changed on disk');
+});
+
+// --- reformat ---
+
+/** `text` with `|` for the caret, reformatted: the result with its caret. */
+function reformatted(text, to) {
+    const caret = text.indexOf('|');
+    const from = text.replace('|', '');
+    const { change, position } = reformat(from, to);
+    assert.equal(from.slice(0, change.from) + change.insert + from.slice(change.to), to);
+    const at = position(caret);
+    return `${to.slice(0, at)}|${to.slice(at)}`;
+}
+
+test('reformat keeps the caret at its token', () => {
+    const to = '{\n  "a": 1,\n  "b": "x y"\n}\n';
+    assert.equal(reformatted('{"a":1|,"b":"x y"}', to), '{\n  "a": 1|,\n  "b": "x y"\n}\n');
+    assert.equal(reformatted('{"a":1,"b":"x |y"}', to), '{\n  "a": 1,\n  "b": "x |y"\n}\n');
+    assert.equal(reformatted('{"a":    1,"b":   |"x y"}', to), '{\n  "a": 1,\n  "b": |"x y"\n}\n');
+    assert.equal(reformatted('|{"a":1,"b":"x y"}', to), '|{\n  "a": 1,\n  "b": "x y"\n}\n');
+    assert.equal(reformatted('{"a":1,"b":"x y"}|', to), '{\n  "a": 1,\n  "b": "x y"\n}|\n');
+});
+
+test('reformat edits only the part that differs', () => {
+    assert.deepEqual(reformat('[\n  1,2,\n  3\n]', '[\n  1,\n  2,\n  3\n]').change,
+        { from: 6, to: 6, insert: '\n  ' });
+    assert.deepEqual(reformat('[]', '[]').change, { from: 2, to: 2, insert: '' });
 });
