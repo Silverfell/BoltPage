@@ -338,7 +338,10 @@ pub(crate) fn on_window_event(win: &tauri::Window, event: &tauri::WindowEvent) {
             let destroyed = matches!(event, tauri::WindowEvent::Destroyed);
 
             // The last unsaved editor a quit was waiting for.
-            if destroyed && app.state::<AppState>().quit.window_gone(&window_label) {
+            if destroyed
+                && app.state::<AppState>().quit.window_gone(&window_label)
+                && crate::quit::ready_to_quit(&app)
+            {
                 app.exit(0);
             }
 

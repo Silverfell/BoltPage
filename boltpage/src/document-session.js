@@ -15,10 +15,40 @@ function bufferText(raw) {
 }
 
 /**
+ * The one edit that turns `from` into `to`, and where a position in `from` lands
+ * in it. The texts differ only in white space, so a caret stays at its token.
+ */
+export function reformat(from, to) {
+    const shorter = Math.min(from.length, to.length);
+    let head = 0;
+    while (head < shorter && from[head] === to[head]) head++;
+    let tail = 0;
+    while (tail < shorter - head && from.at(-1 - tail) === to.at(-1 - tail)) tail++;
+
+    const space = /[ \t\r\n]*/y;
+    const runEnd = (text, at) => { space.lastIndex = at; space.exec(text); return space.lastIndex; };
+    function position(pos) {
+        let a = Math.min(head, pos);
+        let b = a;
+        while (a < pos) {
+            if (from[a] === to[b]) { a++; b++; continue; }
+            const [aEnd, bEnd] = [runEnd(from, a), runEnd(to, b)];
+            if (aEnd > pos || (aEnd === a && bEnd === b)) break;
+            a = aEnd;
+            b = bEnd;
+        }
+        return b;
+    }
+    return { change: { from: head, to: from.length - tail, insert: to.slice(head, to.length - tail) }, position };
+}
+
+/**
  * @param {object} deps
  * @param {string} deps.kind - document kind (KIND_* from constants.js)
  * @param {() => Promise<string>} deps.read - raw file text
- * @param {(content: string) => Promise<void>} deps.write - rejects on failure
+ * @param {(content: string, expected: string|null) => Promise<boolean>} deps.write
+ *     - false, with nothing written, when the file no longer holds `expected`;
+ *     null writes whatever it holds. Rejects on failure
  * @param {(content: string) => Promise<string>} deps.formatJson - rejects on invalid JSON
  * @param {{getText: () => string, setText: (text: string, why: 'format'|'reload') => void}} deps.buffer
  * @param {{setTimeout: Function, clearTimeout: Function}} deps.clock
@@ -37,6 +67,8 @@ export function createDocumentSession({ kind, read, write, formatJson, buffer, c
     // Last known on-disk content, LF-normalized. Used to tell our own save echo
     // (and no-op rewrites) apart from genuine external modifications.
     let diskText = '';
+    // The same content exactly as the file holds it.
+    let diskRaw = '';
     // True while the session itself replaces the buffer, so edited() doesn't
     // mark it dirty or schedule a save for it.
     let replacing = false;
@@ -87,6 +119,7 @@ export function createDocumentSession({ kind, read, write, formatJson, buffer, c
         eol = crlf === 0 ? 'LF' : crlf === ends.length ? 'CRLF' : 'Mixed';
         lineEnds = eol === 'Mixed' ? ends : [];
         diskText = bufferText(raw);
+        diskRaw = raw;
         return diskText;
     }
 
@@ -147,8 +180,9 @@ export function createDocumentSession({ kind, read, write, formatJson, buffer, c
         return true;
     }
 
-    // One write of the current buffer. True when it reached the disk.
-    async function writeOnce() {
+    // One write of the current buffer: 'written', 'failed', or 'conflict' when
+    // the file changed and `overwrite` is not set.
+    async function writeOnce(overwrite) {
         let content = buffer.getText();
 
         // JSON files are laid out the way the preview shows them; only the
@@ -170,7 +204,10 @@ export function createDocumentSession({ kind, read, write, formatJson, buffer, c
 
         try {
             const encoded = encode(content);
-            await write(encoded);
+            if (!(await write(encoded, overwrite ? null : diskRaw))) {
+                reportConflict();
+                return 'conflict';
+            }
             writes++;
             conflict = false;
             remember(encoded);
@@ -178,23 +215,25 @@ export function createDocumentSession({ kind, read, write, formatJson, buffer, c
             // REASON: any write failure means the same thing here - not on disk.
             console.error('Failed to save file:', err);
             onStatus('Error saving', 'warning');
-            return false;
+            return 'failed';
         }
         // Edits that landed during the write keep the buffer dirty.
         dirty = buffer.getText() !== content;
         if (dirty) onStatus('Modified', 'warning');
         else onStatus('Saved', 'success');
-        return true;
+        return 'written';
     }
 
     // Writes until the buffer is on disk or a write fails. An autosave pass
     // stops after one write when nobody is waiting: edits that landed during
     // it are left to the debounce ('unflushed', which save() callers never
     // see because waiting on a flush makes it keep writing).
-    async function flush() {
+    async function flush(overwrite = false) {
         try {
             for (;;) {
-                if (!(await writeOnce())) return 'failed';
+                const result = await writeOnce(overwrite);
+                if (result !== 'written') return result;
+                overwrite = false;
                 if (!dirty) return 'persisted';
                 if (!awaited) return 'unflushed';
             }
@@ -221,7 +260,8 @@ export function createDocumentSession({ kind, read, write, formatJson, buffer, c
         if (!flushing && !dirty) return Promise.resolve('persisted');
         if (conflict && !overwrite) return Promise.resolve('conflict');
         awaited = true;
-        if (!flushing) flushing = flush();
+        // Only a conflict the user has been told about is overwritten.
+        if (!flushing) flushing = flush(conflict);
         return flushing;
     }
 
@@ -253,7 +293,10 @@ export function createDocumentSession({ kind, read, write, formatJson, buffer, c
             // A save during the read: what came back may be the text before it.
             if (!flushing && writes === writesBefore) break;
         }
-        if (bufferText(raw) === diskText) return;
+        if (bufferText(raw) === diskText) {
+            remember(raw); // the line ends may have changed
+            return;
+        }
         if (dirty) {
             remember(raw);
             reportConflict();

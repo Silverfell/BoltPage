@@ -97,11 +97,7 @@ pub(crate) fn handle(app: &AppHandle, event: MenuEvent) {
             MENU_PRINT | MENU_EXPORT_PDF => {
                 window::print_focused_webview(app);
             }
-            MENU_QUIT => {
-                if quit::ready_to_quit(app) {
-                    app.exit(0);
-                }
-            }
+            MENU_QUIT => quit::quit_app(app.clone()),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             MENU_SETUP_CLI => {
                 let app_clone = app.clone();

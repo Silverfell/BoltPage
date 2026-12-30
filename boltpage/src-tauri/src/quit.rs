@@ -18,8 +18,8 @@ use crate::AppState;
 struct State {
     /// Labels of the editors holding text that is not on disk.
     unsaved: HashSet<String>,
-    /// A quit is waiting for them to close.
-    quitting: bool,
+    /// The editors a quit is waiting for; none when no quit is under way.
+    waiting: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -39,20 +39,21 @@ impl QuitGate {
     /// app may quit now.
     fn request(&self) -> Vec<String> {
         let mut state = self.0.lock().unwrap();
-        state.quitting = !state.unsaved.is_empty();
-        state.unsaved.iter().cloned().collect()
+        state.waiting = state.unsaved.clone();
+        state.waiting.iter().cloned().collect()
     }
 
     /// The user kept an editor open: the quit is off.
     fn cancel(&self) {
-        self.0.lock().unwrap().quitting = false;
+        self.0.lock().unwrap().waiting.clear();
     }
 
-    /// A window was destroyed. True when a waiting quit can go ahead.
+    /// A window was destroyed. True when it was the last one a quit waited
+    /// for; another editor may hold unsaved text by now, so ask again.
     pub(crate) fn window_gone(&self, label: &str) -> bool {
         let mut state = self.0.lock().unwrap();
         state.unsaved.remove(label);
-        state.quitting && state.unsaved.is_empty()
+        state.waiting.remove(label) && state.waiting.is_empty()
     }
 }
 
@@ -66,6 +67,15 @@ pub(crate) fn ready_to_quit(app: &AppHandle) -> bool {
         }
     }
     waiting.is_empty()
+}
+
+/// Quit as soon as no editor holds unsaved text: the Quit item of the menu on
+/// Windows, and its shortcut, which the pages handle.
+#[tauri::command]
+pub(crate) fn quit_app(app: AppHandle) {
+    if ready_to_quit(&app) {
+        app.exit(0);
+    }
 }
 
 /// Answer `applicationShouldTerminate:`, the one question every macOS quit
@@ -237,6 +247,21 @@ mod tests {
         // Saved while closing, then gone.
         quit.set_unsaved("e2", false);
         assert!(quit.window_gone("e2"));
+    }
+
+    #[test]
+    fn text_typed_during_a_quit_is_asked_about_and_leaves_nothing_armed() {
+        let quit = QuitGate::default();
+        quit.set_unsaved("a", true);
+        assert_eq!(quit.request(), ["a"]);
+        quit.set_unsaved("b", true);
+        assert!(quit.window_gone("a"));
+        // The caller asks again, which now waits for b.
+        assert_eq!(quit.request(), ["b"]);
+        quit.cancel();
+        quit.set_unsaved("b", false);
+        assert!(!quit.window_gone("viewer"));
+        assert!(!quit.window_gone("b"));
     }
 
     #[test]

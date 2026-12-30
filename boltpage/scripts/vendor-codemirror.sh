@@ -87,6 +87,7 @@ cp codemirror.min.js "$OUT_DIR/"
              @lezer/highlight @lezer/common @lezer/markdown @lezer/lr \
              @codemirror/lang-html @codemirror/lang-css @codemirror/lang-javascript \
              @codemirror/autocomplete @codemirror/lint style-mod w3c-keyname crelt \
+             @lezer/html @lezer/css @lezer/javascript @marijn/find-cluster-break \
              @replit/codemirror-vim; do
     f="node_modules/$pkg/LICENSE"
     if [ -f "$f" ]; then

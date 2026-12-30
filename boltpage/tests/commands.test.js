@@ -28,12 +28,9 @@ test('duplicate key bindings are rejected', () => {
     assert.throws(() => createCommands(table, focused), /"search" is already bound to "find": Ctrl\+Shift\+F/);
 });
 
-test('a duplicate is caught in a chord and a native binding', () => {
+test('a duplicate is caught in a chord', () => {
     const chord = recording([{ id: 'a', keys: 'Mod+K Mod+P' }, { id: 'b', keys: 'Mod+K Mod+P' }]);
     assert.throws(() => createCommands(chord.table, focused), /already bound to "a"/);
-
-    const native = recording([{ id: 'a', keys: 'Mod+N', native: true }, { id: 'b', keys: 'Mod+N' }]);
-    assert.throws(() => createCommands(native.table, focused), /already bound to "a"/);
 });
 
 test('same key with different modifiers, and a chord prefix, are not duplicates', () => {
@@ -73,7 +70,7 @@ test('the palette hint is derived from the binding', () => {
         { id: 'replace', keys: 'Mod+Alt+F', label: 'Replace' },
         { id: 'next', keys: 'Mod+G', label: 'Find Next' },
         { id: 'palette', keys: 'Mod+K Mod+P', label: 'Palette' },
-        { id: 'new', keys: 'Mod+N', native: true, label: 'New File' },
+        { id: 'new', keys: 'Mod+N', label: 'New File' },
         { id: 'wrap', label: 'Toggle Word Wrap' },
     ]);
     const hints = (mac) => Object.fromEntries(
@@ -86,17 +83,6 @@ test('the palette hint is derived from the binding', () => {
         find: 'Ctrl+F', search: 'Ctrl+Shift+F', replace: 'Ctrl+Alt+F', next: 'Ctrl+G',
         palette: 'Ctrl+K Ctrl+P', new: 'Ctrl+N', wrap: undefined,
     });
-});
-
-test('a native binding gets no handler', () => {
-    const { ran, table } = recording([
-        { id: 'next', keys: 'F3' },
-        { id: 'new', keys: 'Mod+N', native: true },
-    ]);
-    const { shortcuts } = createCommands(table, focused);
-    assert.deepEqual(strokes(shortcuts), ['+f3']);
-    shortcuts[0].action();
-    assert.deepEqual(ran, ['next']);
 });
 
 test('chords are grouped by their first key', () => {

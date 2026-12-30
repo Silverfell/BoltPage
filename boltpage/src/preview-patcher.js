@@ -81,7 +81,7 @@ function tocSignatureOf(container) {
 }
 
 export function createPreviewPatcher({ container, parse, enhancers, find, onOutlineChanged, onMetricsInvalidated }) {
-    const nodeKeys = new WeakMap();
+    let nodeKeys = new WeakMap();
     let lastTocSignature = null;
 
     /**
@@ -142,5 +142,11 @@ export function createPreviewPatcher({ container, parse, enhancers, find, onOutl
         onOutlineChanged();
     }
 
-    return { patch, swap };
+    /** Keep nothing of what is shown: the next patch is for another file, whose
+     *  relative images and links lead elsewhere. */
+    function reset() {
+        nodeKeys = new WeakMap();
+    }
+
+    return { patch, swap, reset };
 }

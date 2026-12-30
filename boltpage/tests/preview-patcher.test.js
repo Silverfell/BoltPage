@@ -267,3 +267,19 @@ test('swap: replaces everything unkeyed, without enhancers, and always reports t
     assert.deepEqual(container.childNodes, [embed2]);
     assert.ok(log.includes('outline'));
 });
+
+test('reset: the next patch keeps nothing, however alike', () => {
+    const { container, patcher, enhanced } = setup();
+    patcher.patch([el('p', 'logo'), el('p', 'a')]);
+    enhanced.length = 0;
+
+    patcher.reset();
+    const logo = el('p', 'logo'), a = el('p', 'a');
+    assert.deepEqual(patcher.patch([logo, a]), { full: true });
+    assert.equal(container.childNodes[0], logo);
+    assert.equal(container.childNodes.length, 2);
+    assert.deepEqual(enhanced[0], ['math', [logo, a]]);
+    // Patching goes on as usual from here.
+    assert.deepEqual(patcher.patch([el('p', 'logo'), el('p', 'b')]), { full: false });
+    assert.equal(container.childNodes[0], logo);
+});

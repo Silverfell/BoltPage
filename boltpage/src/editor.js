@@ -30,7 +30,8 @@ import {
     KIND_TXT,
 } from './constants.js';
 import { createScrollSync } from './scroll-sync.js';
-import { createDocumentSession, settleBeforeClose } from './document-session.js';
+import { createDocumentSession, reformat, settleBeforeClose } from './document-session.js';
+import { toggleWrap, withoutAppKeys } from './editor-format.js';
 import { createAppearance, savePreference } from './appearance.js';
 import { createFindBar } from './find-bar.js';
 import { createCommands } from './commands.js';
@@ -149,7 +150,7 @@ function buildEditorExtensions() {
         // markdownKeymap must precede defaultKeymap: its Enter (continue
         // list/quote marker) and Backspace (delete empty marker) lose to
         // insertNewlineAndIndent otherwise. indentWithTab is a single binding.
-        keymap.of([...markdownKeymap, ...defaultKeymap, ...historyKeymap, ...foldKeymap, indentWithTab]),
+        keymap.of([...markdownKeymap, ...withoutAppKeys([...defaultKeymap, ...historyKeymap]), ...foldKeymap, indentWithTab]),
         EditorView.updateListener.of(onEditorUpdate),
     ];
 }
@@ -175,17 +176,22 @@ function createEditorView(doc) {
 
 /**
  * Buffer writes the document session asks for. 'format' is the JSON rewrite
- * on save: a full-document change, so CM maps the selection through it and
- * the caret stays put. 'reload' is fresh disk content: it replaces the editor
- * state, which intentionally drops undo history (undoing across an external
- * reload would resurrect a stale file), preserving caret and scroll
- * best-effort. The new state has no search query, so the find bar's is put
- * back and counted again.
+ * on save: the caret stays at the token it was at. 'reload' is fresh disk
+ * content: it replaces the editor state, which intentionally drops undo
+ * history (undoing across an external reload would resurrect a stale file),
+ * preserving caret and scroll best-effort. The new state has no search query,
+ * so the find bar's is put back and counted again.
  */
 function setBufferText(text, why) {
     if (why === 'format') {
+        const { doc, selection } = editorView.state;
+        const { change, position } = reformat(doc.toString(), text);
         editorView.dispatch({
-            changes: { from: 0, to: editorView.state.doc.length, insert: text },
+            changes: change,
+            selection: EditorSelection.create(
+                selection.ranges.map(r => EditorSelection.range(position(r.anchor), position(r.head))),
+                selection.mainIndex,
+            ),
         });
         return;
     }
@@ -440,49 +446,9 @@ function scheduleBufferBroadcast() {
 
 // === Markdown format commands ====================================
 
-/**
- * Wrap the main selection in `before`/`after`; unwrap when the selection (or
- * its immediate surroundings) already carries the markers.
- */
 function cmToggleWrap(view, before, after) {
     if (!view) return;
-    const { state } = view;
-    const range = state.selection.main;
-    const selected = state.sliceDoc(range.from, range.to);
-
-    const alreadyWrapped = selected.startsWith(before) && selected.endsWith(after)
-        && selected.length >= before.length + after.length;
-    if (alreadyWrapped) {
-        const inner = selected.slice(before.length, selected.length - after.length);
-        view.dispatch({
-            changes: { from: range.from, to: range.to, insert: inner },
-            selection: EditorSelection.range(range.from, range.from + inner.length),
-        });
-        view.focus();
-        return;
-    }
-
-    const beforeStart = Math.max(0, range.from - before.length);
-    const outsideBefore = state.sliceDoc(beforeStart, range.from);
-    const outsideAfter = state.sliceDoc(range.to, Math.min(state.doc.length, range.to + after.length));
-    if (outsideBefore === before && outsideAfter === after && selected.length > 0) {
-        view.dispatch({
-            changes: { from: beforeStart, to: range.to + after.length, insert: selected },
-            selection: EditorSelection.range(beforeStart, beforeStart + selected.length),
-        });
-        view.focus();
-        return;
-    }
-
-    view.dispatch({
-        changes: { from: range.from, to: range.to, insert: `${before}${selected}${after}` },
-        selection: selected.length === 0
-            ? EditorSelection.cursor(range.from + before.length)
-            : EditorSelection.range(
-                range.from + before.length,
-                range.from + before.length + selected.length
-            ),
-    });
+    view.dispatch(toggleWrap(view.state, before, after));
     view.focus();
 }
 
@@ -645,7 +611,7 @@ async function initialize() {
         session = createDocumentSession({
             kind: currentFileKind,
             read: () => invoke('read_file', { path: currentFilePath }),
-            write: (content) => invoke('write_file', { path: currentFilePath, content }),
+            write: (content, expected) => invoke('write_file', { path: currentFilePath, content, expected }),
             formatJson: (content) => invoke('format_json_pretty', { content }),
             buffer: {
                 getText: () => editorView.state.doc.toString(),
@@ -925,15 +891,17 @@ const commands = createCommands([
     { id: 'vim-mode',      label: () => `Vim Mode: ${vimModeEnabled ? 'Off' : 'On'}`, action: () => toggleVimMode() },
     { id: 'fold-all',      label: 'Fold All Headings',   action: () => { if (editorView) foldAll(editorView); } },
     { id: 'unfold-all',    label: 'Unfold All',          action: () => { if (editorView) unfoldAll(editorView); } },
-    // The native menu accelerators serve these three bindings.
-    { id: 'print',      keys: 'Mod+P',       native: true, menu: EVENT_MENU_PRINT, label: 'Print…', action: () => printDocument() },
-    { id: 'new-window', keys: 'Mod+Shift+N', native: true, label: 'New Window', action: () => invoke('create_new_window_command').catch(console.error) },
-    { id: 'new-file',   keys: 'Mod+N',       native: true, label: 'New File…',  action: () => invoke('create_new_markdown_file').catch(console.error) },
+    { id: 'print',      keys: 'Mod+P',       menu: EVENT_MENU_PRINT, label: 'Print…', action: () => printDocument() },
+    { id: 'new-window', keys: 'Mod+Shift+N', label: 'New Window', action: () => invoke('create_new_window_command').catch(console.error) },
+    { id: 'new-file',   keys: 'Mod+N',       label: 'New File…',  action: () => invoke('create_new_markdown_file').catch(console.error) },
     ...appearance.commands,
     // Not in the palette.
     { id: 'undo',    menu: EVENT_MENU_UNDO, action: () => undoOrRedo('undo', cmUndo) },
     { id: 'redo',    menu: EVENT_MENU_REDO, action: () => undoOrRedo('redo', cmRedo) },
     { id: 'palette', keys: 'Mod+K Mod+P', menu: EVENT_MENU_COMMAND_PALETTE, action: () => commandPalette.open() },
+    { id: 'export-pdf', keys: 'Mod+Shift+P', action: () => printDocument() },
+    // The Mac's own Quit takes Cmd+Q.
+    ...(IS_MAC ? [] : [{ id: 'quit', keys: 'Mod+Q', action: () => invoke('quit_app').catch(console.error) }]),
 ], { mac: IS_MAC, hasFocus: () => document.hasFocus() });
 
 const commandPalette = createCommandPalette(commands.paletteActions);
